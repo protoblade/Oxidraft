@@ -4365,6 +4365,70 @@ fn the_object_under_the_cursor_is_highlighted_over_the_kept_drawing() {
     assert_eq!(painted_vertices(&h), plain, "and not once the cursor leaves it");
 }
 
+/// A file let go of over the window, as the window system hands it over.
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl eframe::egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn dropped(path: &std::path::Path) -> eframe::egui::DroppedFileHandle {
+    std::sync::Arc::new(Dropped(path.to_path_buf()))
+}
+
+#[test]
+fn drawings_dropped_on_the_window_open_in_tabs() {
+    use eframe::egui::HoveredFile;
+    use oxidraft_app::Drawings;
+    let mut h = Harness::builder().with_size(vec2(1200.0, 800.0)).with_step_dt(0.25).build_eframe(|cc| {
+        let mut app = OxidraftApp::new(cc);
+        let mut doc = Document::new();
+        doc.add(Geometry::Line { start: Point::new(0.0, 0.0), end: Point::new(100.0, 0.0) });
+        app.set_document(doc);
+        Drawings::new(app)
+    });
+    h.run_steps(3);
+    let dir = std::env::temp_dir().join(format!("oxidraft-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (site, plan, notes) = (dir.join("site.dxf"), dir.join("plan.DXF"), dir.join("notes.txt"));
+    let mut drawing = Document::new();
+    drawing.add(Geometry::Line { start: Point::new(0.0, 0.0), end: Point::new(5.0, 5.0) });
+    oxidraft_io_dxf::save_file(&drawing, &site).unwrap();
+    oxidraft_io_dxf::save_file(&drawing, &plan).unwrap();
+    std::fs::write(&notes, "not a drawing").unwrap();
+    // Dragged over the window: it says what letting go will do.
+    let hint = "Drop to open the 2 drawings in new tabs";
+    h.input_mut().hovered_files =
+        [&site, &plan, &notes].map(|p| HoveredFile { path: Some(p.clone()), ..Default::default() }).to_vec();
+    h.run_steps(2);
+    assert!(h.query_by_label(hint).is_some(), "the hint shows");
+    // Let go of: a tab for each drawing, and a word on the file that isn't one.
+    h.input_mut().hovered_files.clear();
+    h.input_mut().dropped_files = [&site, &plan, &notes].map(|p| dropped(p)).to_vec();
+    h.run_steps(1);
+    assert!(h.query_by_label(hint).is_none(), "and goes");
+    assert_eq!(h.state().names(), ["Drawing1.dxf", "site.dxf", "plan.DXF"]);
+    assert_eq!(h.state().active(), 2);
+    wait_till_read(&mut h);
+    assert_eq!(h.state_mut().current().document_mut().len(), 1);
+    let said = h.state_mut().current().engine_mut().history().to_vec();
+    assert!(said.iter().any(|l| l == "notes.txt is not a drawing: only DWG and DXF files open."), "{said:?}");
+    // Dropped again: the tab it's in.
+    let ctx = h.ctx.clone();
+    h.state_mut().handle(&ctx, oxidraft_app::drawings::TabRequest::Switch(0));
+    h.input_mut().dropped_files = vec![dropped(&site)];
+    h.run_steps(1);
+    assert_eq!((h.state().names().len(), h.state().active()), (3, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn drawings_opened_in_tabs_are_read_in_the_background() {
     use oxidraft_app::Drawings;

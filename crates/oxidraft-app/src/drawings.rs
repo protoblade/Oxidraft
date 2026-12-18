@@ -6,7 +6,7 @@
 //! the main window); closing one's window puts it back in the tabs, and
 //! QVDRAWINGCLOSE all of them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{self, Rect, pos2, vec2};
 
@@ -308,6 +308,7 @@ impl Drawings {
         let tabs: Vec<(String, bool)> = self.list.iter().map(|d| (d.file_name(), d.is_dirty())).collect();
         let mut closed = Vec::new();
         let mut requests = Vec::new();
+        let mut dropped = Vec::new();
         for (i, rect) in slots.into_iter().filter(|(i, _)| *i != self.active) {
             let Some(app) = self.list.get_mut(i) else { continue };
             app.clipboard = self.clipboard.clone();
@@ -320,6 +321,8 @@ impl Drawings {
             let id = egui::ViewportId::from_hash_of(("drawing_window", i));
             let close = ctx.show_viewport_immediate(id, builder, |ui, _| {
                 eframe::App::ui(app, ui, frame);
+                drop_hint(ui.ctx());
+                dropped.extend(dropped_paths(ui.ctx()));
                 ui.ctx().input(|i| i.viewport().close_requested())
             });
             self.clipboard = app.clipboard.clone();
@@ -340,6 +343,23 @@ impl Drawings {
         for r in requests {
             self.handle(ctx, r);
         }
+        self.open_dropped(ctx, dropped);
+    }
+
+    /// Files dragged onto a window from Finder or Explorer: each DWG or
+    /// DXF drawing opens in a tab of its own (or goes to its tab if it's
+    /// open already); of any other file, the drawing you're in says it
+    /// isn't one.
+    fn open_dropped(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let (drawings, others): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| is_drawing(p));
+        for path in drawings {
+            self.handle(ctx, TabRequest::Open(path));
+        }
+        for path in others {
+            let name =
+                path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            self.list[self.active].engine.log(format!("{name} is not a drawing: only DWG and DXF files open."));
+        }
     }
 
     /// The drawings in windows of their own, by their number in the list.
@@ -357,6 +377,8 @@ impl Drawings {
         for path in oxidraft_macos::opened() {
             self.handle(&ctx, TabRequest::Open(path));
         }
+        // Or dragged onto the window.
+        self.open_dropped(&ctx, dropped_paths(&ctx));
         let tabs: Vec<(String, bool)> = self.list.iter().map(|d| (d.file_name(), d.is_dirty())).collect();
         let app = &mut self.list[self.active];
         app.clipboard = self.clipboard.clone();
@@ -374,8 +396,53 @@ impl Drawings {
         if let Some(request) = self.list[self.active].tab_request.take() {
             self.handle(&ctx, request);
         }
+        drop_hint(&ctx);
         self.windows(&ctx, frame);
     }
+}
+
+/// Whether a file is one Oxidraft opens: a DWG or DXF drawing.
+fn is_drawing(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dwg") || e.eq_ignore_ascii_case("dxf"))
+}
+
+/// The files let go of over the window this frame.
+fn dropped_paths(ctx: &egui::Context) -> Vec<PathBuf> {
+    ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect())
+}
+
+/// While files are dragged over the window, it's shaded and says what
+/// letting go of them will do.
+fn drop_hint(ctx: &egui::Context) {
+    let (files, drawings, unknown) = ctx.input(|i| {
+        let files = &i.raw.hovered_files;
+        let drawings = files.iter().filter(|f| f.path.as_deref().is_some_and(is_drawing)).count();
+        (files.len(), drawings, files.iter().any(|f| f.path.is_none()))
+    });
+    if files == 0 {
+        return;
+    }
+    let text = match drawings {
+        // Some systems don't say what's being dragged till it's let go of.
+        0 if unknown => "Drop drawings to open them in new tabs".to_owned(),
+        0 => "Only DWG and DXF drawings open here".to_owned(),
+        1 => "Drop to open the drawing in a new tab".to_owned(),
+        n => format!("Drop to open the {n} drawings in new tabs"),
+    };
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("drop_hint"))
+        .order(egui::Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            // The shade under the note, over all of the window.
+            ui.ctx().layer_painter(ui.layer_id()).rect_filled(screen, 0.0, egui::Color32::from_black_alpha(90));
+            egui::Frame::popup(ui.style()).inner_margin(16.0).show(ui, |ui| {
+                ui.label(egui::RichText::new(text).size(16.0));
+            });
+        });
 }
 
 impl eframe::App for Drawings {
