@@ -2,7 +2,7 @@
 //! text, and written by swapping placeholder POINTs (which the crate gives
 //! handles and owners) for HATCH data.
 
-use oxidraft_geom::{EPSILON, Point};
+use oxidraft_geom::{EPSILON, Point, spline::Spline};
 use oxidraft_model::{Color, Geometry, HatchPattern, Lineweight, Vertex, hatch::GradientKind, linetype};
 
 use crate::{color_from_raw, eol, linetype_from_dxf, lineweight_from_dxf};
@@ -67,14 +67,158 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// One edge of an edge-defined boundary path, as polyline vertices (the
-/// edge's end is the next edge's start).
-fn edge(c: &mut Cursor) -> Option<Vec<Vertex>> {
+/// One edge of an edge-defined boundary path, as polyline vertices, and
+/// where the last one's segment ends.
+#[derive(Clone)]
+struct Edge {
+    vertices: Vec<Vertex>,
+    end: Point,
+}
+
+impl Edge {
+    fn backwards(&self) -> Edge {
+        let ends = self.vertices.iter().skip(1).map(|v| v.point).chain([self.end]);
+        let mut vertices: Vec<Vertex> =
+            ends.zip(&self.vertices).map(|(p, v)| Vertex { bulge: -v.bulge, ..Vertex::at(p) }).collect();
+        vertices.reverse();
+        Edge { vertices, end: self.vertices[0].point }
+    }
+
+    /// How far its end is from its start.
+    fn gap(&self) -> f64 {
+        self.end.distance(self.vertices[0].point)
+    }
+
+    /// `next` after it, with a straight line to it unless they meet.
+    fn append(&mut self, next: Edge, same: f64) {
+        if self.end.distance(next.vertices[0].point) > same {
+            self.vertices.push(Vertex::at(self.end));
+        }
+        self.vertices.extend(next.vertices);
+        self.end = next.end;
+    }
+}
+
+/// A path's edges joined end to end into closed rings. AutoCAD keeps them
+/// in no order, either way round, and several rings may share a path.
+fn rings(edges: &[Edge]) -> Vec<Vec<Vertex>> {
+    // Both ends of every edge, by x.
+    let mut ends: Vec<(Point, usize, bool)> = Vec::new();
+    let (mut lo, mut hi) = (Point::new(f64::INFINITY, f64::INFINITY), Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for (i, e) in edges.iter().enumerate() {
+        ends.extend([(e.vertices[0].point, i, false), (e.end, i, true)]);
+        for p in e.vertices.iter().map(|v| v.point).chain([e.end]) {
+            (lo, hi) = (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y)));
+        }
+    }
+    ends.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+    // Ends this close are the same point.
+    let same = lo.distance(hi) * 1e-6;
+    let meeting = |p: Point| {
+        let from = ends.partition_point(|e| e.0.x < p.x - same);
+        ends[from..].iter().take_while(move |e| e.0.x <= p.x + same).filter(move |e| e.0.distance(p) <= same)
+    };
+    let mut used = vec![false; edges.len()];
+    let mut follow = |first: usize, backwards: bool| -> Option<Edge> {
+        if std::mem::replace(&mut used[first], true) {
+            return None;
+        }
+        let mut chain = if backwards { edges[first].backwards() } else { edges[first].clone() };
+        // On to the nearest edge, until back at the start.
+        while let Some(&(_, i, backwards)) = meeting(chain.end)
+            .filter(|e| !used[e.1] && e.0.distance(chain.end) < chain.gap())
+            .min_by(|a, b| a.0.distance(chain.end).total_cmp(&b.0.distance(chain.end)))
+        {
+            used[i] = true;
+            chain.append(if backwards { edges[i].backwards() } else { edges[i].clone() }, same);
+        }
+        Some(chain)
+    };
+    // From the ends that meet no other first: those chains stay open.
+    let mut loose: Vec<(usize, bool)> =
+        ends.iter().filter(|e| meeting(e.0).count() < 2).map(|&(_, i, at_end)| (i, at_end)).collect();
+    loose.sort_unstable();
+    let starts = loose.into_iter().chain((0..edges.len()).map(|i| (i, false)));
+    let chains: Vec<Edge> = starts.filter_map(|(i, at_end)| follow(i, at_end)).collect();
+    let (closed, open): (Vec<Edge>, Vec<Edge>) = chains.into_iter().partition(|c| c.gap() <= same);
+    let mut out: Vec<Vec<Vertex>> = closed.into_iter().map(|c| c.vertices).collect();
+    out.extend(bridged(open, same));
+    out
+}
+
+/// Open chains closed into rings with straight lines, the narrowest gaps
+/// first, between chains or a chain's own ends.
+fn bridged(mut open: Vec<Edge>, same: f64) -> Vec<Vec<Vertex>> {
+    let mut out = Vec::new();
+    let close = |mut chain: Edge| {
+        chain.vertices.push(Vertex::at(chain.end));
+        chain.vertices
+    };
+    // With no sense to be made of so many, each on its own.
+    if open.len() > 200 {
+        return open.into_iter().map(close).collect();
+    }
+    while !open.is_empty() {
+        // (gap, chain, the end it's at, the other chain, the end there)
+        let mut best: Option<(f64, usize, bool, usize, bool)> = None;
+        let mut consider = |gap: f64, i, i_end, j, j_end| {
+            if best.is_none_or(|b| gap < b.0) {
+                best = Some((gap, i, i_end, j, j_end));
+            }
+        };
+        for (i, a) in open.iter().enumerate() {
+            // A straight line has nothing to close by itself.
+            if a.vertices.len() > 1 || a.vertices[0].bulge != 0.0 {
+                consider(a.gap(), i, true, i, false);
+            }
+            for (j, b) in open.iter().enumerate().skip(i + 1) {
+                for (i_end, p) in [(true, a.end), (false, a.vertices[0].point)] {
+                    for (j_end, q) in [(false, b.vertices[0].point), (true, b.end)] {
+                        consider(p.distance(q), i, i_end, j, j_end);
+                    }
+                }
+            }
+        }
+        match best {
+            None => break,
+            Some((_, i, _, j, _)) if i == j => out.push(close(open.swap_remove(i))),
+            Some((_, i, i_end, j, j_end)) => {
+                // `j` is after `i`, so `i` stays where it is.
+                let next = open.swap_remove(j);
+                let chain = if i_end { open[i].clone() } else { open[i].backwards() };
+                open[i] = chain;
+                open[i].append(if j_end { next.backwards() } else { next }, same);
+            }
+        }
+    }
+    out
+}
+
+/// An arc of a circle of any sweep, as bulges of half a circle at most.
+fn arc_edge(center: Point, radius: f64, start: f64, sweep: f64) -> Edge {
+    let parts = if sweep.abs() > 180.0 + 1e-9 { 2 } else { 1 };
+    let part = sweep / f64::from(parts);
+    let bulge = (part.to_radians() / 4.0).tan();
+    Edge {
+        vertices: (0..parts).map(|i| Vertex::new(center.polar(radius, start + part * f64::from(i)), bulge)).collect(),
+        end: center.polar(radius, start + sweep),
+    }
+}
+
+/// Points strung together by straight lines.
+fn chords(mut points: Vec<Point>) -> Option<Edge> {
+    let end = points.pop()?;
+    (!points.is_empty()).then(|| Edge { vertices: points.into_iter().map(Vertex::at).collect(), end })
+}
+
+/// Reads one edge. `None` if it isn't one; an edge without a length comes
+/// as `Some(None)`.
+fn edge(c: &mut Cursor) -> Option<Option<Edge>> {
     match c.int(72)? {
         1 => {
             let start = c.point(10)?;
-            c.point(11)?;
-            Some(vec![Vertex::at(start)])
+            let end = c.point(11)?;
+            Some(Some(Edge { vertices: vec![Vertex::at(start)], end }))
         }
         2 => {
             let (center, radius) = (c.point(10)?, c.num(40)?);
@@ -86,60 +230,91 @@ fn edge(c: &mut Cursor) -> Option<Vec<Vertex>> {
                 span = 360.0;
             }
             let (start, sweep) = if ccw { (s, span) } else { (-s, -span) };
-            Some(vec![Vertex::new(center.polar(radius, start), (sweep.to_radians() / 4.0).tan())])
+            Some(Some(arc_edge(center, radius, start, sweep)))
         }
         3 => {
             let (center, major) = (c.point(10)?, c.point(11)?);
             let (ratio, s, e) = (c.num(40)?, c.num(50)?, c.num(51)?);
             let ccw = c.int(73).unwrap_or(1) != 0;
             let minor = Point::new(-major.y, major.x) * ratio;
+            // The angles are as seen from the center: from them, how far
+            // round the ellipse's own parameter is.
+            let parameter = |angle: f64| {
+                let a = angle.to_radians();
+                let t = (a.sin() / ratio).atan2(a.cos());
+                (t + ((a - t) / std::f64::consts::TAU).round() * std::f64::consts::TAU).to_degrees()
+            };
+            let (s, e) = if ratio > 0.0 { (parameter(s), parameter(e)) } else { (s, e) };
             let mut span = (e - s).rem_euclid(360.0);
             if span <= EPSILON {
                 span = 360.0;
             }
             let (start, sweep) = if ccw { (s, span) } else { (-s, -span) };
             let steps = 32;
-            Some(
-                (0..steps)
-                    .map(|i| {
-                        let t = (start + sweep * f64::from(i) / f64::from(steps)).to_radians();
-                        Vertex::at(center + major * t.cos() + minor * t.sin())
-                    })
-                    .collect(),
-            )
+            let points = (0..=steps).map(|i| {
+                let t = (start + sweep * f64::from(i) / f64::from(steps)).to_radians();
+                center + major * t.cos() + minor * t.sin()
+            });
+            Some(chords(points.collect()))
         }
-        // A spline, approximated by its fit points or else its control points.
         4 => {
-            c.int(94)?;
+            let degree = c.int(94)?;
             c.int(73)?;
             c.int(74)?;
-            let knots = c.int(95)?;
+            let count = c.int(95)?;
             c.int(96)?;
-            for _ in 0..knots {
-                c.num(40)?;
+            let mut knots = Vec::new();
+            for _ in 0..count {
+                knots.push(c.num(40)?);
             }
-            let mut control = Vec::new();
+            let (mut control, mut weights) = (Vec::new(), Vec::new());
             while let Some(code) = c.peek().filter(|code| [10, 42].contains(code)) {
                 if code == 10 {
                     control.push(c.point(10)?);
                 } else {
-                    c.num(42);
+                    weights.extend(c.num(42));
                 }
             }
             let mut fit = Vec::new();
+            // Without fit points (before AutoCAD 2010) this 97 is the path's.
+            let before = c.at;
             if let Some(n) = c.int(97) {
-                for _ in 0..n {
-                    fit.push(c.point(11)?);
+                if n > 0 && c.peek() != Some(11) {
+                    c.at = before;
+                } else {
+                    for _ in 0..n {
+                        fit.push(c.point(11)?);
+                    }
+                    c.point(12);
+                    c.point(13);
                 }
-                c.point(12);
-                c.point(13);
             }
-            let mut points = if fit.len() >= 2 { fit } else { control };
-            points.pop();
-            Some(points.into_iter().map(Vertex::at).collect())
+            Some(chords(spline_points(degree, control, knots, weights, fit)))
         }
         _ => None,
     }
+}
+
+/// Points along a spline edge: eight to each of its pieces.
+fn spline_points(degree: i64, control: Vec<Point>, knots: Vec<f64>, weights: Vec<f64>, fit: Vec<Point>) -> Vec<Point> {
+    let fallback = if fit.len() >= 2 { fit.clone() } else { control.clone() };
+    let curve = usize::try_from(degree)
+        .ok()
+        .and_then(|degree| Spline::new(degree, control, knots, weights, false))
+        .or_else(|| Spline::through(&fit, false));
+    let Some(curve) = curve else { return fallback };
+    let (from, to) = curve.domain();
+    let mut at: Vec<f64> = curve.knots().iter().copied().filter(|k| (from..=to).contains(k)).collect();
+    at.dedup();
+    let mut steps = if curve.degree() == 1 { 1 } else { 8 };
+    if at.len() < 5 && steps > 1 {
+        steps = 32;
+    }
+    let mut points = vec![curve.point_at(from)];
+    for w in at.windows(2) {
+        points.extend((1..=steps).map(|i| curve.point_at(w[0] + (w[1] - w[0]) * f64::from(i) / f64::from(steps))));
+    }
+    points
 }
 
 /// The boundary loops, pattern, scale and angle of one HATCH's AcDbHatch data.
@@ -158,9 +333,11 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
                 vertices.push(Vertex::new(p, bulge));
             }
         } else {
+            let mut edges = Vec::new();
             for _ in 0..c.int(93)? {
-                vertices.extend(edge(c)?);
+                edges.extend(edge(c)?);
             }
+            loops.extend(rings(&edges).into_iter().filter(|r| r.len() >= 2));
         }
         if let Some(n) = c.int(97) {
             for _ in 0..n {
@@ -175,8 +352,10 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
         return None;
     }
     let (mut scale, mut angle) = (1.0, 0.0);
-    // The first pattern line's base point: where the pattern starts.
+    // The first pattern line's base point: where the pattern starts. And
+    // its angle, and the way to the next one.
     let mut origin: Option<Point> = None;
+    let (mut line_angle, mut to_next): (Option<f64>, Option<Point>) = (None, None);
     let (mut gradient, mut gradient_angle, mut colors, mut gradient_name) = (false, 0.0, Vec::new(), "LINEAR");
     while let Some(code) = c.peek() {
         match code {
@@ -190,6 +369,11 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
                 let x = c.num(43).unwrap_or(0.0);
                 origin = Some(Point::new(x, c.num(44).unwrap_or(0.0)));
             }
+            53 if line_angle.is_none() => line_angle = Some(c.num(53).unwrap_or(0.0)),
+            45 if to_next.is_none() => {
+                let x = c.num(45).unwrap_or(0.0);
+                to_next = Some(Point::new(x, c.num(46).unwrap_or(0.0)));
+            }
             _ => c.at += 1,
         }
     }
@@ -202,7 +386,16 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
     // Patterns Oxidraft doesn't have show as ANSI31 at their scale and angle.
     let pattern = if solid { HatchPattern::Solid } else { HatchPattern::from_name(name).unwrap_or_default() };
     let origin = origin.unwrap_or_default();
-    Some(Geometry::Hatch { origin, loops, pattern, scale: if scale > 0.0 { scale } else { 1.0 }, angle })
+    let mut scale = if scale > 0.0 { scale } else { 1.0 };
+    // The lines are as far apart as they say, whatever the scale does: it
+    // may be of another pattern of that name, or left at 1.
+    if let (Some(a), Some(to_next), Some(&(_, spacing))) = (line_angle, to_next, pattern.families().first()) {
+        let lines = to_next.cross(Point::ORIGIN.polar(1.0, a)).abs() / spacing;
+        if lines > 1e-9 && (lines / scale - 1.0).abs() > 1e-6 {
+            scale = lines;
+        }
+    }
+    Some(Geometry::Hatch { origin, loops, pattern, scale, angle })
 }
 
 /// Every HATCH in a text DXF file.
@@ -440,5 +633,117 @@ mod tests {
         assert!(l[2].point.approx_eq(Point::new(10.0, 10.0)) && (l[2].bulge + 1.0).abs() < 1e-9, "{:?}", l[2]);
         let area = Geometry::Polyline { vertices: l.clone(), closed: true }.area().unwrap();
         assert!((area - (100.0 - std::f64::consts::PI * 12.5)).abs() < 1e-6, "{area}");
+    }
+
+    /// A DXF of one hatch: its name, boundary paths of edges, and what
+    /// follows them.
+    fn hatch_of(name: &str, paths: &[Vec<String>], after: &str) -> Geometry {
+        let mut dxf =
+            format!("0\nSECTION\n2\nENTITIES\n0\nHATCH\n8\n0\n100\nAcDbHatch\n2\n{name}\n70\n0\n91\n{}\n", paths.len());
+        for p in paths {
+            dxf += &format!("92\n1\n93\n{}\n{}97\n0\n", p.len(), p.concat());
+        }
+        dxf += &format!("75\n0\n76\n1\n{after}98\n0\n0\nENDSEC\n0\nEOF\n");
+        read_hatches(dxf.as_bytes()).remove(0).geometry
+    }
+
+    fn line_edge(a: (f64, f64), b: (f64, f64)) -> String {
+        format!("72\n1\n10\n{}\n20\n{}\n11\n{}\n21\n{}\n", a.0, a.1, b.0, b.1)
+    }
+
+    /// Each ring's area.
+    fn areas(g: &Geometry) -> Vec<f64> {
+        let Geometry::Hatch { loops, .. } = g else { panic!() };
+        loops.iter().map(|l| Geometry::Polyline { vertices: l.clone(), closed: true }.area().unwrap().abs()).collect()
+    }
+
+    #[test]
+    fn edges_in_any_order_and_direction_join_into_rings() {
+        // A wall as AutoCAD keeps it: its sides neither in order nor all
+        // the same way round.
+        let wall = vec![
+            line_edge((119.0, 3.0), (119.0, 0.0)),
+            line_edge((0.0, 0.0), (119.0, 0.0)),
+            line_edge((0.0, 3.0), (0.0, 0.0)),
+            line_edge((0.0, 3.0), (119.0, 3.0)),
+        ];
+        let got = areas(&hatch_of("ANSI31", std::slice::from_ref(&wall), ""));
+        assert!(got.len() == 1 && (got[0] - 357.0).abs() < 1e-9, "{got:?}");
+        // Two of them in one path, sides mixed, are two rings.
+        let other = [
+            line_edge((200.0, 0.0), (210.0, 0.0)),
+            line_edge((200.0, 10.0), (210.0, 10.0)),
+            line_edge((200.0, 10.0), (200.0, 0.0)),
+            line_edge((210.0, 0.0), (210.0, 10.0)),
+        ];
+        let mixed = wall.iter().zip(&other).flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+        let got = areas(&hatch_of("ANSI31", &[mixed], ""));
+        assert!(got.len() == 2 && (got[0] - 357.0).abs() < 1e-9 && (got[1] - 100.0).abs() < 1e-9, "{got:?}");
+        // A side missing, and one short of its corner: closed straight across.
+        let gaps = vec![
+            line_edge((10.0, 10.0), (0.0, 10.0)),
+            line_edge((0.0, 0.0), (10.0, 0.0)),
+            line_edge((10.0, 9.9), (10.0, 0.0)),
+        ];
+        let got = areas(&hatch_of("ANSI31", &[gaps], ""));
+        assert!(got.len() == 1 && (got[0] - 100.0).abs() < 1e-9, "{got:?}");
+    }
+
+    #[test]
+    fn curved_edges_join_whichever_way_they_run() {
+        // A half disc whose arc, clockwise in the file, is met backwards,
+        // and a whole circle in a path of its own.
+        let arc = "72\n2\n10\n5\n20\n0\n40\n5\n50\n180\n51\n360\n73\n0\n".to_string();
+        let circle = "72\n2\n10\n50\n20\n0\n40\n2\n50\n0\n51\n360\n73\n1\n".to_string();
+        let g = hatch_of("ANSI31", &[vec![line_edge((0.0, 0.0), (10.0, 0.0)), arc.clone()], vec![circle]], "");
+        let (got, pi) = (areas(&g), std::f64::consts::PI);
+        assert!((got[0] - 12.5 * pi).abs() < 1e-9 && (got[1] - 4.0 * pi).abs() < 1e-9, "{got:?}");
+        let g = hatch_of("ANSI31", &[vec![arc, line_edge((0.0, 0.0), (10.0, 0.0))]], "");
+        assert!((areas(&g)[0] - 12.5 * pi).abs() < 1e-9);
+        let Geometry::Hatch { loops, .. } = &g else { panic!() };
+        assert!(loops[0].iter().any(|v| v.point.approx_eq(Point::new(10.0, 0.0))), "{loops:?}");
+        // An ellipse's angles are as seen from its center: at 45 degrees
+        // this one is as far across as up.
+        let ellipse = "72\n3\n10\n0\n20\n0\n11\n10\n21\n0\n40\n0.5\n50\n0\n51\n45\n73\n1\n".to_string();
+        let g = hatch_of("ANSI31", &[vec![ellipse]], "");
+        let Geometry::Hatch { loops, .. } = &g else { panic!() };
+        let end = loops[0].last().unwrap().point;
+        assert!((end.x - end.y).abs() < 1e-9 && (end.x - 20f64.sqrt()).abs() < 1e-9, "{end:?}");
+        // A spline edge is the curve, not its control points: this one's
+        // highest point is at three quarters of theirs.
+        let spline = "72\n4\n94\n3\n73\n0\n74\n0\n95\n8\n96\n4\n".to_string()
+            + &"40\n0\n".repeat(4)
+            + &"40\n1\n".repeat(4)
+            + "10\n0\n20\n0\n10\n0\n20\n4\n10\n10\n20\n4\n10\n10\n20\n0\n";
+        let g = hatch_of("ANSI31", &[vec![line_edge((0.0, 0.0), (10.0, 0.0)), spline]], "");
+        assert!((g.bounds().max.y - 3.0).abs() < 1e-9, "{:?}", g.bounds());
+    }
+
+    #[test]
+    fn pattern_lines_say_how_far_apart_they_are() {
+        let square = vec![
+            line_edge((0.0, 0.0), (10.0, 0.0)),
+            line_edge((10.0, 0.0), (10.0, 10.0)),
+            line_edge((10.0, 10.0), (0.0, 10.0)),
+            line_edge((0.0, 10.0), (0.0, 0.0)),
+        ];
+        let scale = |name: &str, after: &str| {
+            let Geometry::Hatch { scale, .. } = hatch_of(name, std::slice::from_ref(&square), after) else { panic!() };
+            scale
+        };
+        let lines = |turn: f64, dx: f64, dy: f64| {
+            format!("52\n{turn}\n41\n1\n77\n0\n78\n1\n53\n{}\n43\n0\n44\n0\n45\n{dx}\n46\n{dy}\n79\n0\n", turn + 45.0)
+        };
+        // Lines 25.4 apart at a scale of 1, turned a right angle; in a
+        // pattern Oxidraft doesn't have too.
+        let side = 25.4 / 2f64.sqrt();
+        for name in ["ANSI31", "CONCRETE"] {
+            let got = scale(name, &lines(90.0, -side, -side));
+            assert!((got - 8.0).abs() < 1e-9, "{name}: {got}");
+        }
+        // As far apart as the scale makes them: it stays as it is.
+        let side = 3.175 / 2f64.sqrt();
+        assert_eq!(scale("ANSI31", &lines(0.0, -side, side)), 1.0);
+        assert_eq!(scale("ANSI31", "52\n0\n41\n2.5\n77\n0\n78\n0\n"), 2.5);
     }
 }

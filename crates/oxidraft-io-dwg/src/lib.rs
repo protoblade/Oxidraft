@@ -108,8 +108,26 @@ pub fn read(bytes: &[u8]) -> Result<Opened, Error> {
         .map_err(|e| format!("not a readable DWG file ({e})"))?;
     let version = Version::of(cad.version);
     keep_known_xdata(&mut cad);
+    turn_clockwise_arcs(&mut cad);
     let imported = imported_from(&mut cad)?;
     Ok(Opened { imported, version })
+}
+
+/// A hatch outline's clockwise arcs have their angles negated in a DWG.
+/// acadrust turns them the right way when it reads DXF and back when it
+/// writes it, but not when it reads DWG, which mirrored them.
+fn turn_clockwise_arcs(cad: &mut CadDocument) {
+    for e in cad.entities_mut() {
+        let acadrust::EntityType::Hatch(h) = e else { continue };
+        for edge in h.paths.iter_mut().flat_map(|p| &mut p.edges) {
+            if let acadrust::entities::BoundaryEdge::CircularArc(a) = edge
+                && !a.counter_clockwise
+            {
+                a.start_angle = std::f64::consts::TAU - a.start_angle;
+                a.end_angle = std::f64::consts::TAU - a.end_angle;
+            }
+        }
+    }
 }
 
 /// Oxidraft keeps no other extended data than hyperlinks and what it adds
@@ -2155,6 +2173,38 @@ mod tests {
         for version in [Version::R2018, Version::R2000] {
             check(&read(&write(&doc, version).unwrap()).unwrap().imported.document, &format!("{version:?}"));
         }
+    }
+
+    #[test]
+    fn hatch_outlines_with_clockwise_arcs_read_the_right_way_round() {
+        use acadrust::entities::{BoundaryEdge, BoundaryPath, CircularArcEdge, Hatch, LineEdge};
+        use acadrust::types::Vector2;
+        // A quarter disc at the origin, above and right of it: its arc runs
+        // clockwise from 90 degrees to 0, which a DWG has as -90 to 0.
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let mut path = BoundaryPath::new();
+        path.add_edge(BoundaryEdge::Line(LineEdge { start: Vector2::new(0.0, 0.0), end: Vector2::new(10.0, 0.0) }));
+        path.add_edge(BoundaryEdge::CircularArc(CircularArcEdge {
+            center: Vector2::new(0.0, 0.0),
+            radius: 10.0,
+            start_angle: -quarter,
+            end_angle: 0.0,
+            counter_clockwise: false,
+        }));
+        path.add_edge(BoundaryEdge::Line(LineEdge { start: Vector2::new(0.0, 0.0), end: Vector2::new(0.0, 10.0) }));
+        let mut hatch = Hatch::new();
+        hatch.paths.push(path);
+        let mut cad = CadDocument::new();
+        cad.add_entity(acadrust::EntityType::Hatch(Box::new(hatch))).unwrap();
+        let mut dwg = Cursor::new(Vec::new());
+        DwgWriter::write_to_writer(&mut dwg, &cad).unwrap();
+        let doc = read(&dwg.into_inner()).unwrap().imported.document;
+        let g = &doc.entities().next().unwrap().geometry;
+        let Geometry::Hatch { loops, .. } = g else { panic!("{g:?}") };
+        assert_eq!(loops.len(), 1);
+        let area = Geometry::Polyline { vertices: loops[0].clone(), closed: true }.area().unwrap().abs();
+        assert!((area - 25.0 * std::f64::consts::PI).abs() < 1e-6, "{area}");
+        assert!(g.contains(Point::new(6.0, 6.0)) && !g.contains(Point::new(-1.0, -1.0)));
     }
 
     #[test]

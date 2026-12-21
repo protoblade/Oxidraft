@@ -3,7 +3,7 @@
 //! Boundaries are filled even-odd, so islands inside islands alternate
 //! (AutoCAD's "Normal" island style).
 
-use oxidraft_geom::{Point, curve::Seg};
+use oxidraft_geom::{Aabb, Point, curve::Seg};
 
 use crate::entity::Vertex;
 
@@ -241,29 +241,75 @@ pub fn pattern_lines(
     Some(out)
 }
 
-/// Triangles covering the boundary: the largest loop is the outside, the
-/// others are holes.
+/// Triangles covering the boundary, even-odd: loops in no other, or in an
+/// even number of them, are outsides, each less the ones next inside it.
 pub fn triangles(polys: &[Vec<Point>]) -> Vec<[Point; 3]> {
-    let Some(outer) =
-        (0..polys.len()).max_by(|&a, &b| signed_area(&polys[a]).abs().total_cmp(&signed_area(&polys[b]).abs()))
-    else {
-        return Vec::new();
-    };
-    let mut order = vec![outer];
-    order.extend((0..polys.len()).filter(|&i| i != outer));
-    let mut coords = Vec::new();
-    let mut holes = Vec::new();
-    let mut points = Vec::new();
-    for (k, &i) in order.iter().enumerate() {
-        if k > 0 {
-            holes.push(points.len());
-        }
-        for p in &polys[i] {
-            coords.extend([p.x, p.y]);
-            points.push(*p);
+    if let [only] = polys {
+        return cut(only, &[]);
+    }
+    let areas: Vec<f64> = polys.iter().map(|p| signed_area(p).abs()).collect();
+    let boxes: Vec<Option<Aabb>> = polys.iter().map(|p| bounds(p)).collect();
+    let inside: Vec<Option<Point>> = polys.iter().map(|p| point_in(p)).collect();
+    // The loops each one is in, the smallest of them last.
+    let around: Vec<Vec<usize>> = (0..polys.len())
+        .map(|i| {
+            let Some(p) = inside[i] else { return Vec::new() };
+            let mut around: Vec<usize> = (0..polys.len())
+                .filter(|&j| j != i && (areas[j], j) > (areas[i], i) && boxes[j].is_some_and(|b| b.contains(p)))
+                .filter(|&j| contains(&polys[j..=j], p))
+                .collect();
+            around.sort_by(|&a, &b| areas[b].total_cmp(&areas[a]));
+            around
+        })
+        .collect();
+    let mut holes: Vec<Vec<&[Point]>> = vec![Vec::new(); polys.len()];
+    for (i, around) in around.iter().enumerate() {
+        if let Some(&outer) = around.last().filter(|_| !around.len().is_multiple_of(2)) {
+            holes[outer].push(&polys[i]);
         }
     }
-    let Ok(indices) = earcutr::earcut(&coords, &holes, 2) else { return Vec::new() };
+    (0..polys.len())
+        .filter(|&i| inside[i].is_some() && around[i].len().is_multiple_of(2))
+        .flat_map(|i| cut(&polys[i], &holes[i]))
+        .collect()
+}
+
+fn bounds(poly: &[Point]) -> Option<Aabb> {
+    poly.iter().map(|&p| Aabb::from_points(p, p)).reduce(Aabb::union)
+}
+
+/// A point well inside a loop: midway along the longest stretch inside it
+/// at half its height (or near, so as not to run along an edge).
+fn point_in(poly: &[Point]) -> Option<Point> {
+    let b = bounds(poly)?;
+    let mut best: Option<(f64, Point)> = None;
+    for part in [0.5, 0.37, 0.71] {
+        let y = b.min.y + (b.max.y - b.min.y) * part;
+        let mut xs: Vec<f64> = (0..poly.len())
+            .map(|i| (poly[i], poly[(i + 1) % poly.len()]))
+            .filter(|(p, q)| (p.y > y) != (q.y > y))
+            .map(|(p, q)| p.x + (y - p.y) * (q.x - p.x) / (q.y - p.y))
+            .collect();
+        xs.sort_by(f64::total_cmp);
+        for &[x0, x1] in xs.as_chunks::<2>().0 {
+            if x1 > x0 && best.is_none_or(|(w, _)| x1 - x0 > w) {
+                best = Some((x1 - x0, Point::new((x0 + x1) / 2.0, y)));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Triangles covering `outer` less `holes`.
+fn cut(outer: &[Point], holes: &[&[Point]]) -> Vec<[Point; 3]> {
+    let mut points = outer.to_vec();
+    let mut starts = Vec::new();
+    for hole in holes {
+        starts.push(points.len());
+        points.extend_from_slice(hole);
+    }
+    let coords: Vec<f64> = points.iter().flat_map(|p| [p.x, p.y]).collect();
+    let Ok(indices) = earcutr::earcut(&coords, &starts, 2) else { return Vec::new() };
     indices.as_chunks::<3>().0.iter().map(|&[a, b, c]| [points[a], points[b], points[c]]).collect()
 }
 
@@ -316,6 +362,22 @@ mod tests {
         assert!(contains(&polys, Point::new(1.0, 1.0)));
         assert!(!contains(&polys, Point::new(5.0, 5.0)), "inside the island");
         assert!(!contains(&polys, Point::new(11.0, 5.0)));
+    }
+
+    #[test]
+    fn fills_cover_separate_loops_and_islands_in_islands() {
+        let area = |t: &[[Point; 3]]| t.iter().map(|t| signed_area(t).abs()).sum::<f64>();
+        let covered = |t: &[[Point; 3]], p: Point| t.iter().any(|t| contains(&[t.to_vec()], p));
+        // Two squares apart, one with an island that has one of its own.
+        let loops = [square(4.0, 4.0, 2.0), square(20.0, 0.0, 5.0), square(0.0, 0.0, 10.0), square(4.5, 4.5, 1.0)];
+        let t = triangles(&polygons(&loops));
+        assert!((area(&t) - (100.0 - 4.0 + 1.0 + 25.0)).abs() < 1e-9, "{}", area(&t));
+        for (x, y, filled) in [(1.0, 2.0, true), (4.2, 5.1, false), (5.1, 5.2, true), (22.0, 1.0, true)] {
+            assert_eq!(covered(&t, Point::new(x, y)), filled, "({x}, {y})");
+        }
+        // Touching along an edge, neither is in the other.
+        let t = triangles(&polygons(&[square(0.0, 0.0, 10.0), square(10.0, 2.0, 4.0)]));
+        assert!((area(&t) - 116.0).abs() < 1e-9, "{}", area(&t));
     }
 
     #[test]
