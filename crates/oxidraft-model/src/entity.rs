@@ -871,7 +871,7 @@ impl Geometry {
                 closed: *closed,
             },
             Geometry::Ellipse(e) => Geometry::Ellipse(e.mapped(f, flips)),
-            Geometry::Spline(s) => Geometry::Spline(s.mapped(f)),
+            Geometry::Spline(s) => Geometry::Spline(s.mapped(f, flips)),
             Geometry::Xline { base, direction } => {
                 Geometry::Xline { base: f(*base), direction: f(*base + *direction) - f(*base) }
             }

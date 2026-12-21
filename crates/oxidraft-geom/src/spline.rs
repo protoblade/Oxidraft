@@ -626,15 +626,18 @@ impl Spline {
 
     /// The curve after moving its control and fit points with `f` (exact
     /// for moves, rotations, uniform scaling and mirroring).
-    pub fn mapped(&self, f: &dyn Fn(Point) -> Point) -> Spline {
+    pub fn mapped(&self, f: &dyn Fn(Point) -> Point, flips: bool) -> Spline {
         let def = Definition {
             control: self.def.control.iter().map(|p| f(*p)).collect(),
+            knots: self.def.knots.clone(),
+            weights: self.def.weights.clone(),
             fit: self.def.fit.iter().map(|p| f(*p)).collect(),
-            ..(*self.def).clone()
         };
-        let mut s = Spline { def: Arc::new(def), ..self.clone() };
-        s.approximate();
-        s
+        // The arcs fit the curve as well after it as before: moved along,
+        // not fitted again, which takes far longer (a block's splines are
+        // mapped each time it's drawn).
+        let segs = self.segs.iter().map(|s| s.mapped(f, flips)).collect();
+        Spline { degree: self.degree, def: Arc::new(def), closed: self.closed, segs, params: self.params.clone() }
     }
 
     /// Control points of a periodic curve repeat its first few at the end;
@@ -695,6 +698,32 @@ mod tests {
         // Two points make a straight line.
         let line = Spline::through(&pts(&[(0.0, 0.0), (4.0, 3.0)]), false).unwrap();
         assert!(line.point_at(0.5).approx_eq(Point::new(2.0, 1.5)));
+    }
+
+    #[test]
+    fn a_transform_takes_the_arcs_along() {
+        let fit = pts(&[(0.0, 0.0), (10.0, 5.0), (20.0, 0.0), (30.0, 8.0), (35.0, 2.0)]);
+        let s = Spline::through(&fit, false).unwrap();
+        // Scaled, turned and moved a long way off; and mirrored first too.
+        for flips in [false, true] {
+            let f = |p: Point| {
+                let p = if flips { Point::new(-p.x, p.y) } else { p };
+                (p * 2.5).rotated_about(Point::ORIGIN, 37.0) + Point::new(450_000.0, 5_200_000.0)
+            };
+            let m = s.mapped(&f, flips);
+            assert_eq!(m.segs().len(), s.segs().len());
+            for (a, b) in s.segs().iter().zip(m.segs()) {
+                for t in [0.0, 0.3, 1.0] {
+                    let off = f(a.point_at(t)).distance(b.point_at(t));
+                    assert!(off < 1e-6, "flips {flips}: {off} at {t}");
+                }
+            }
+            // Still the curve its control points make.
+            for u in [0.1, 0.45, 0.8] {
+                let on = m.segs().iter().map(|seg| seg.distance_to(m.point_at(u))).fold(f64::INFINITY, f64::min);
+                assert!(on < 2e-5, "flips {flips}: off by {on}");
+            }
+        }
     }
 
     #[test]

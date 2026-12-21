@@ -98,6 +98,24 @@ pub use menubar::ToolbarPlace;
 pub use settings::Settings;
 pub use wblock::{Afterwards, WblockSource};
 
+/// eframe's graphics options, with buffers as big as the graphics card
+/// takes. Unasked it's 256 MB, and one drawing's triangles going over that
+/// ends the program.
+fn wgpu_options() -> eframe::WgpuConfiguration {
+    use eframe::egui_wgpu::WgpuSetup;
+    let mut options = eframe::NativeOptions::default().wgpu_options;
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        let device = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut wanted = device(adapter);
+            let most = adapter.limits().max_buffer_size;
+            wanted.required_limits.max_buffer_size = wanted.required_limits.max_buffer_size.max(most);
+            wanted
+        });
+    }
+    options
+}
+
 /// Opens the main window.
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -108,6 +126,7 @@ pub fn run() -> eframe::Result {
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).unwrap_or_default(),
             ),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let file = std::env::args_os().nth(1).map(std::path::PathBuf::from);

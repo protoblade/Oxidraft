@@ -221,6 +221,23 @@ impl Seg {
         }
     }
 
+    /// The segment after a similarity transform: where it sends points, and
+    /// whether it flips orientation (mirroring).
+    pub fn mapped(&self, f: &dyn Fn(Point) -> Point, flips: bool) -> Seg {
+        match self {
+            Seg::Line(s) => Seg::Line(Segment::new(f(s.start), f(s.end))),
+            Seg::Arc(a) => {
+                let (center, start) = (f(a.center), f(a.start_point()));
+                Seg::Arc(ArcSeg {
+                    center,
+                    radius: center.distance(start),
+                    start: center.angle_to(start),
+                    sweep: if flips { -a.sweep } else { a.sweep },
+                })
+            }
+        }
+    }
+
     pub fn bounds(&self) -> Aabb {
         match self {
             Seg::Line(s) => Aabb::from_points(s.start, s.end),

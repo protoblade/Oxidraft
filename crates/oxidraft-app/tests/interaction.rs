@@ -4319,6 +4319,28 @@ fn painted_vertices(h: &Harness<'_, OxidraftApp>) -> usize {
 }
 
 #[test]
+fn many_small_splines_take_few_triangles() {
+    use oxidraft_geom::spline::Spline;
+    // Each is hundreds of tiny arcs and a few pixels long. Drawn as finely
+    // as they're kept, a drawing of thousands took more than the graphics
+    // card does, and the program ended.
+    let mut h = app_with_line();
+    let plain = painted_vertices(&h);
+    let count = 200;
+    for i in 0..count {
+        let x = f64::from(i) * 0.4;
+        let fit: Vec<Point> =
+            (0..30).map(|k| Point::new(x + f64::from(k) * 0.01, 30.0 + f64::from(k * 7 % 5) * 0.02)).collect();
+        let spline = Spline::through(&fit, false).unwrap();
+        assert!(spline.segs().len() > 100, "{}", spline.segs().len());
+        h.state_mut().document_mut().add(Geometry::Spline(spline));
+    }
+    h.run_steps(2);
+    let each = (painted_vertices(&h) - plain) / count as usize;
+    assert!((1..200).contains(&each), "{each} vertices a spline");
+}
+
+#[test]
 fn the_drawing_kept_while_the_cursor_moves_follows_its_changes() {
     let mut h = app_with_line();
     // Back and forth between two points, so all else shows the same.

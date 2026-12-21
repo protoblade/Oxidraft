@@ -7,7 +7,11 @@ use eframe::egui::{
     Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use oxidraft_commands::{Tracked, ViewRequest};
-use oxidraft_geom::{Aabb, Point, curve::Seg, intersect::clip_segment};
+use oxidraft_geom::{
+    Aabb, Point,
+    curve::{ArcSeg, Seg},
+    intersect::clip_segment,
+};
 use oxidraft_model::{
     Geometry, HatchPattern, Lineweight, MODEL, Space, Vertex,
     annotation::text_box,
@@ -1091,11 +1095,15 @@ impl OxidraftApp {
             return self.draw_geometry(painter, rect, g, stroke);
         };
         // Text, fills and the like have no path to dash.
-        let path = self.screen_path(rect, g);
+        let path = self.screen_path(rect, g, None);
         if path.is_empty() {
             return self.draw_geometry(painter, rect, g, stroke);
         }
+        let seen = rect.expand(OUT_OF_SIGHT);
         dash_runs(&path, pattern, |run| {
+            if run.iter().fold(ALL_SIDES, |out, p| out & sides_out(&seen, *p)) != 0 {
+                return;
+            }
             if let [dot] = run {
                 painter.circle_filled(*dot, (stroke.width / 2.0).max(0.8), stroke.color);
             } else {
@@ -1122,7 +1130,8 @@ impl OxidraftApp {
         if wide || g.segments().is_empty() {
             return;
         }
-        let path: Vec<Point> = self.screen_path(rect, g).into_iter().map(|p| self.view.to_world(rect, p)).collect();
+        let path: Vec<Point> =
+            self.screen_path(rect, g, None).into_iter().map(|p| self.view.to_world(rect, p)).collect();
         for (e, at, along) in linetype::embedded_along(&path, lt, scale) {
             let (angle, turned) = e.direction(along);
             match &e.content {
@@ -1168,9 +1177,12 @@ impl OxidraftApp {
     }
 
     /// A curve's lines and arcs as one screen polyline, with arcs split
-    /// finely enough to look smooth at the current zoom. Construction lines
-    /// and rays are cut to the view.
-    fn screen_path(&self, rect: Rect, g: &Geometry) -> Vec<Pos2> {
+    /// finely enough to look smooth at the current zoom, and no finer than
+    /// can be seen ([`ScreenPath`]). Construction lines and rays are cut to
+    /// the view. What's outside `seen`, if given, is only as long as it
+    /// needs to be to come back in at the right place: nothing for a curve
+    /// that doesn't.
+    fn screen_path(&self, rect: Rect, g: &Geometry, seen: Option<Rect>) -> Vec<Pos2> {
         if g.is_infinite() {
             let Some(Seg::Line(s)) = g.segments().first().copied() else { return Vec::new() };
             let view = self.world_rect(rect.expand(4.0));
@@ -1186,30 +1198,37 @@ impl OxidraftApp {
                 if vertices.len() < 2 {
                     return Vec::new();
                 }
-                let mut points = Vec::with_capacity(vertices.len() + 1);
-                points.extend(vertices.iter().map(|v| self.view.to_screen(rect, v.point)));
-                if *closed {
-                    points.push(points[0]);
+                let mut path = ScreenPath::new(seen);
+                for v in vertices.iter().chain(vertices.first().filter(|_| *closed)) {
+                    path.push(self.view.to_screen(rect, v.point));
                 }
-                return points;
+                return path.finish();
             }
             _ => {}
         }
-        let mut points: Vec<Pos2> = Vec::new();
-        for seg in g.segments() {
+        let segments = g.segments();
+        let mut path = ScreenPath::new(seen);
+        // A spline is thousands of tiny arcs: those that together don't go
+        // far enough to see aren't worth working out where they end.
+        let mut gone = 0.0;
+        for (n, seg) in segments.iter().enumerate() {
+            if n == 0 {
+                path.push(self.view.to_screen(rect, seg.point_at(0.0)));
+            }
+            gone += seg.length() * self.view.scale;
+            if gone < f64::from(FINEST) && n + 1 < segments.len() {
+                continue;
+            }
+            gone = 0.0;
             let steps = match seg {
                 Seg::Line(_) => 1,
-                Seg::Arc(a) => {
-                    let screen_len = a.length() * self.view.scale;
-                    (screen_len / 4.0).clamp(4.0, 720.0) as usize
-                }
+                Seg::Arc(a) => arc_steps(a, self.view.scale),
             };
-            let first = usize::from(!points.is_empty());
-            for i in first..=steps {
-                points.push(self.view.to_screen(rect, seg.point_at(i as f64 / steps as f64)));
+            for i in 1..=steps {
+                path.push(self.view.to_screen(rect, seg.point_at(i as f64 / steps as f64)));
             }
         }
-        points
+        path.finish()
     }
 
     fn draw_geometry(&self, painter: &Painter, rect: Rect, g: &Geometry, stroke: Stroke) {
@@ -1237,7 +1256,7 @@ impl OxidraftApp {
             }
             _ => {}
         }
-        let points = self.screen_path(rect, g);
+        let points = self.screen_path(rect, g, Some(rect.expand(OUT_OF_SIGHT)));
         if points.len() >= 2 {
             painter.add(Shape::line(points, stroke));
         }
@@ -1274,7 +1293,7 @@ impl OxidraftApp {
             for (seg, v) in g.segments().iter().zip(vertices) {
                 let steps = match seg {
                     Seg::Line(_) => 1,
-                    Seg::Arc(a) => ((a.length() * self.view.scale / 4.0).clamp(4.0, 720.0)) as usize,
+                    Seg::Arc(a) => arc_steps(a, self.view.scale),
                 };
                 let side = |sign: f64| -> Vec<Pos2> {
                     (0..=steps)
@@ -1293,7 +1312,7 @@ impl OxidraftApp {
             return;
         }
         if let Some(w) = oxidraft_model::constant_width(vertices) {
-            let mut path = self.screen_path(rect, &g);
+            let mut path = self.screen_path(rect, &g, None);
             if closed && path.len() > 2 && path[0].distance(path[path.len() - 1]) < 0.01 {
                 path.pop();
             }
@@ -1306,7 +1325,7 @@ impl OxidraftApp {
         for (seg, v) in g.segments().iter().zip(vertices) {
             let steps = match seg {
                 Seg::Line(_) => 1,
-                Seg::Arc(a) => ((a.length() * self.view.scale / 4.0).clamp(4.0, 720.0)) as usize,
+                Seg::Arc(a) => arc_steps(a, self.view.scale),
             };
             let first = mesh.vertices.len() as u32;
             for i in 0..=steps {
@@ -1722,6 +1741,95 @@ fn nav_button(ui: &mut Ui, icon: Icon, on: bool, tip: &str) -> Response {
     response.on_hover_text(tip)
 }
 
+/// How many straight pieces an arc is drawn as, `scale` screen points to a
+/// drawing unit: each about 4 points long, or shorter where it turns more
+/// than 22.5° in that.
+fn arc_steps(a: &ArcSeg, scale: f64) -> usize {
+    let long = (a.length() * scale / 4.0).floor();
+    let turned = (a.sweep.abs() / 22.5).ceil();
+    long.max(turned).clamp(1.0, 720.0) as usize
+}
+
+/// Points of a curve closer together than this, in screen points, look
+/// like one: half a pixel on a screen with two to a point.
+const FINEST: f32 = 0.25;
+
+/// How far outside the drawing area a curve is still drawn, in screen
+/// points: more than its thickest line reaches.
+const OUT_OF_SIGHT: f32 = 64.0;
+
+/// All of [`sides_out`]'s sides.
+const ALL_SIDES: u8 = 0b1111;
+
+/// The sides of `r` that `p` is outside of, a bit each: a line between two
+/// points outside the same side doesn't cross `r`.
+fn sides_out(r: &Rect, p: Pos2) -> u8 {
+    u8::from(p.x < r.left())
+        | u8::from(p.x > r.right()) << 1
+        | u8::from(p.y < r.top()) << 2
+        | u8::from(p.y > r.bottom()) << 3
+}
+
+/// A curve's points on screen as they're worked out, keeping only those
+/// that show. A drawing may have millions of points in curves a few
+/// pixels long, more than a graphics card takes.
+struct ScreenPath {
+    points: Vec<Pos2>,
+    /// The last point given, if it wasn't kept.
+    left_out: Option<Pos2>,
+    /// Where it can be seen, if points out of there are left out.
+    seen: Option<Rect>,
+    /// The sides of `seen` every point since the last one kept is outside.
+    out: u8,
+    /// The sides every point so far is outside.
+    all_out: u8,
+}
+
+impl ScreenPath {
+    fn new(seen: Option<Rect>) -> Self {
+        Self { points: Vec::new(), left_out: None, seen, out: 0, all_out: ALL_SIDES }
+    }
+
+    fn push(&mut self, p: Pos2) {
+        let sides = self.seen.map_or(0, |r| sides_out(&r, p));
+        self.all_out &= sides;
+        let Some(&last) = self.points.last() else {
+            self.out = sides;
+            return self.points.push(p);
+        };
+        // Too close to the last one to tell apart, or still outside.
+        let near = last.distance(p) < FINEST;
+        if near || self.out & sides != 0 {
+            self.out &= sides;
+            self.left_out = Some(p);
+            return;
+        }
+        // Back in from outside, from where it was last.
+        if let Some(q) = self.left_out.take().filter(|q| last.distance(*q) >= FINEST) {
+            self.points.push(q);
+            self.out = self.seen.map_or(0, |r| sides_out(&r, q));
+            return self.push(p);
+        }
+        self.points.push(p);
+        self.out = sides;
+    }
+
+    /// The points to draw, up to the last one given: none if all of it is
+    /// out of sight. A curve too small to see is a dot, not nothing.
+    fn finish(mut self) -> Vec<Pos2> {
+        if self.all_out != 0 && self.seen.is_some() {
+            return Vec::new();
+        }
+        self.points.extend(self.left_out);
+        if let [a, b] = self.points[..]
+            && a.distance(b) < FINEST
+        {
+            self.points[1] = a + vec2(2.0 * FINEST, 0.0);
+        }
+        self.points
+    }
+}
+
 /// The part of the canvas a zoomed region fills, clear of the viewport
 /// label and the floating command line.
 fn fit_area(rect: Rect) -> Rect {
@@ -1985,6 +2093,51 @@ pub(crate) fn paint_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `points` as [`ScreenPath`] keeps them.
+    fn kept(points: &[Pos2], seen: Option<Rect>) -> Vec<Pos2> {
+        let mut path = ScreenPath::new(seen);
+        points.iter().for_each(|p| path.push(*p));
+        path.finish()
+    }
+
+    #[test]
+    fn curves_keep_only_the_points_that_show() {
+        // Ten thousand points round a circle of 5: no more than can be told
+        // apart, none far from the curve, and it closes.
+        let round = |n: usize, r: f32| -> Vec<Pos2> {
+            let at = |i| std::f32::consts::TAU * i as f32 / n as f32;
+            (0..=n).map(|i| pos2(50.0 + r * at(i).cos(), 50.0 + r * at(i).sin())).collect()
+        };
+        let circle = kept(&round(10_000, 5.0), None);
+        assert!((60..=130).contains(&circle.len()), "{}", circle.len());
+        assert!(circle.iter().all(|p| (p.distance(pos2(50.0, 50.0)) - 5.0).abs() < 0.01));
+        assert!(circle[0].distance(circle[circle.len() - 1]) < 0.01);
+        // Too small to see: a dot.
+        let dot = kept(&round(1000, 0.05), None);
+        assert!(dot.len() == 2 && (dot[0].distance(dot[1]) - 0.5).abs() < 0.01, "{dot:?}");
+        // Corners stay as they are.
+        let corners = [pos2(0.0, 0.0), pos2(30.0, 0.0), pos2(30.0, 20.0), pos2(0.0, 0.0)];
+        assert_eq!(kept(&corners, None), corners);
+    }
+
+    #[test]
+    fn curves_out_of_sight_come_back_in_where_they_should() {
+        let seen = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        // Out on the right, up and down there, and in again lower down.
+        let mut path = vec![pos2(50.0, 20.0), pos2(150.0, 20.0)];
+        path.extend((0..500).map(|i| pos2(200.0 + (i % 7) as f32 * 9.0, i as f32)));
+        path.extend([pos2(150.0, 80.0), pos2(50.0, 80.0)]);
+        let ends = [path[0], path[1], pos2(150.0, 80.0), pos2(50.0, 80.0)];
+        assert_eq!(kept(&path, Some(seen)), ends);
+        // Round a corner without coming in: past both sides, not cut across.
+        let corner = [pos2(50.0, -20.0), pos2(150.0, -20.0), pos2(150.0, 50.0), pos2(90.0, 50.0)];
+        assert_eq!(kept(&corner, Some(seen)), corner);
+        // Never in sight: nothing. Straight across it: all there.
+        assert!(kept(&[pos2(150.0, 0.0), pos2(180.0, 50.0), pos2(150.0, 90.0)], Some(seen)).is_empty());
+        let across = [pos2(-50.0, 50.0), pos2(150.0, 50.0)];
+        assert_eq!(kept(&across, Some(seen)), across);
+    }
 
     #[test]
     fn dashes_split_screen_paths_as_the_linetype_does() {
