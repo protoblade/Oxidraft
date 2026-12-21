@@ -696,11 +696,7 @@ pub fn measurement(p1: Point, p2: Point, rotation: f64, aligned: bool) -> f64 {
 /// The displayed text: an override with `<>` standing for the measurement,
 /// as in AutoCAD, or the measurement itself.
 pub fn dimension_text(text: Option<&str>, measured: f64) -> String {
-    let value = format_measurement(measured);
-    match text {
-        Some(t) => t.replace("<>", &value),
-        None => value,
-    }
+    override_text(text, format_measurement(measured))
 }
 
 /// A closed filled arrowhead with its tip at `tip`, pointing against `into`
@@ -1186,10 +1182,16 @@ pub fn format_angle(degrees: f64) -> String {
     format!("{degrees:.0}°")
 }
 
-/// Text override with `<>` standing for an already formatted value.
+/// Text override with `<>` standing for an already formatted value, and
+/// `%%` control codes for their characters. A diameter sign before the
+/// value isn't doubled by the value's own.
 fn override_text(text: Option<&str>, value: String) -> String {
     match text {
-        Some(t) => t.replace("<>", &value),
+        Some(t) => {
+            let t = decode_control_codes(t);
+            let t = if value.starts_with('Ø') { t.replace("Ø<>", "<>") } else { t };
+            t.replace("<>", &value)
+        }
         None => value,
     }
 }
@@ -1788,6 +1790,11 @@ mod tests {
 
         assert!((measurement(Point::ORIGIN, Point::new(3.0, 4.0), 0.0, true) - 5.0).abs() < 1e-12);
         assert_eq!(dimension_text(Some("<> TYP"), 5.0), "5.00 TYP");
+        assert_eq!(dimension_text(Some("%%c<> %%P0.1"), 5.0), "Ø5.00 ±0.1");
+        // A diameter's value has the sign already.
+        let diameter = || radial_value(Point::ORIGIN, Point::new(8.5, 0.0), true);
+        assert_eq!(override_text(Some("%%c<>"), diameter()), "Ø17.00");
+        assert_eq!(override_text(Some("4x <> H7"), diameter()), "4x Ø17.00 H7");
     }
 
     #[test]
