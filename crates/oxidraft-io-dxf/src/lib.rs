@@ -24,6 +24,7 @@ mod array_xdata;
 mod clip_dxf;
 mod dim_xdata;
 mod dimstyle_dxf;
+mod escapes;
 mod hatch_dxf;
 mod layout_dxf;
 mod leader_xdata;
@@ -2809,7 +2810,7 @@ pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
     // The dxf crate drops angles between two lines. Under the other kind's
     // name it reads their points, and their type still tells them apart.
     let bytes = underlay_dxf::rename_type(&bytes, "AcDb2LineAngularDimension", "AcDb3PointAngularDimension");
-    let drawing = Drawing::load(&mut bytes.as_slice())?;
+    let drawing = Drawing::load(&mut &*escapes::keep_backslashes(&bytes))?;
     let raw = Raw {
         attributes: attribute_styles(&bytes),
         layer_flags: layer_flags(&bytes),
@@ -3114,6 +3115,33 @@ mod tests {
                 }
                 _ => assert_eq!(b, g),
             }
+        }
+    }
+
+    #[test]
+    fn texts_keep_their_ends_after_a_backslash() {
+        for t in ["Valve\nA", "Room\n12\n3", "Ø5\nØ", "Größe\nü", "C:\\x"] {
+            let mut doc = Document::new();
+            doc.add(Geometry::Text {
+                position: Point::ORIGIN,
+                height: 2.0,
+                rotation: 0.0,
+                width: 0.0,
+                attach: Default::default(),
+                content: t.into(),
+                look: Default::default(),
+            });
+            let mut out = Vec::new();
+            write(&doc, &mut out).unwrap();
+            let back = read(&mut out.as_slice()).unwrap().document;
+            let Some(Geometry::Text { content, .. }) = back.entities().next().map(|e| &e.geometry) else {
+                panic!("no text")
+            };
+            assert_eq!(
+                oxidraft_model::annotation::plain_text(content),
+                oxidraft_model::annotation::plain_text(t),
+                "{t}"
+            );
         }
     }
 
