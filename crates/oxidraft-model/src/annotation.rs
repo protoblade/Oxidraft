@@ -639,8 +639,30 @@ pub struct DimStyle {
     pub gap: f64,
     /// DIMDEC.
     pub decimals: usize,
+    /// DIMLFAC: what lengths are multiplied by to be shown, as in details
+    /// drawn larger than the rest.
+    pub linear_factor: f64,
+    /// DIMRND: lengths are rounded to a multiple of this; 0 for none.
+    pub rounding: f64,
+    /// DIMZIN, for decimal lengths.
+    pub zeros: DropZeros,
+    /// DIMADEC.
+    pub angle_decimals: usize,
+    /// DIMAZIN.
+    pub angle_zeros: DropZeros,
+    /// DIMDSEP.
+    pub separator: char,
     /// Dimensions made in it are annotative.
     pub annotative: bool,
+}
+
+/// Which zeros a number is shown without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DropZeros {
+    /// The one before the decimal point: .5 for 0.5.
+    pub leading: bool,
+    /// Those at the end: 12.5 for 12.5000, 30 for 30.00.
+    pub trailing: bool,
 }
 
 pub const DEFAULT_DIM_STYLE: DimStyle = DimStyle {
@@ -650,6 +672,12 @@ pub const DEFAULT_DIM_STYLE: DimStyle = DimStyle {
     ext_beyond: 1.25,
     gap: 0.625,
     decimals: 2,
+    linear_factor: 1.0,
+    rounding: 0.0,
+    zeros: DropZeros { leading: false, trailing: false },
+    angle_decimals: 0,
+    angle_zeros: DropZeros { leading: false, trailing: false },
+    separator: '.',
     annotative: false,
 };
 
@@ -683,8 +711,32 @@ pub fn with_dim_style<T>(style: DimStyle, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// A length as dimensions show it.
 pub fn format_measurement(v: f64) -> String {
-    format!("{v:.prec$}", prec = dim_style().decimals)
+    let s = dim_style();
+    let mut v = v * s.linear_factor;
+    if s.rounding > 0.0 {
+        v = (v / s.rounding).round() * s.rounding;
+    }
+    format_number(v, s.decimals, s.zeros, s.separator)
+}
+
+/// `v` to so many decimals, halves rounded up as AutoCAD does.
+fn format_number(v: f64, decimals: usize, zeros: DropZeros, separator: char) -> String {
+    let ten = 10f64.powi(decimals as i32);
+    // A half may have come out a hair less.
+    let rounded = (v.abs() * ten + 1e-7).round() / ten;
+    let mut out = format!("{:.decimals$}", if rounded.is_finite() { rounded } else { v.abs() });
+    if zeros.trailing && out.contains('.') {
+        out.truncate(out.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    if zeros.leading && out.starts_with("0.") {
+        out.remove(0);
+    }
+    if v < 0.0 && rounded != 0.0 {
+        out.insert(0, '-');
+    }
+    out.replace('.', separator.encode_utf8(&mut [0; 4]))
 }
 
 /// The measured value of a linear dimension along `rotation` (or along
@@ -738,10 +790,6 @@ pub fn dimension_primitives(
     scale: f64,
     extra: &DimExtra,
 ) -> Vec<Geometry> {
-    if let Some(style) = extra.style {
-        let plain = DimExtra { style: None, ..extra.clone() };
-        return with_dim_style(style, || dimension_primitives(p1, p2, line, rotation, aligned, text, scale, &plain));
-    }
     let s = &dim_style();
     let r = if aligned { p1.angle_to(p2) } else { rotation };
     let u = Point::ORIGIN.polar(1.0, r);
@@ -900,7 +948,8 @@ pub struct DimExtra {
     pub breaks: Vec<(Point, Point)>,
     /// A jog in its dimension line here (DIMJOGLINE).
     pub jog: Option<Point>,
-    /// Its own style, overriding the drawing's (DIMOVERRIDE).
+    /// Its own style, where that isn't the drawing's: the one it was
+    /// made in, with what DIMOVERRIDE changed.
     pub style: Option<DimStyle>,
     /// Inspection data around its text (DIMINSPECT).
     pub inspection: Option<Inspection>,
@@ -1177,9 +1226,10 @@ pub fn two_line_angle(a: (Point, Point), b: (Point, Point), at: Point) -> Option
     Some(if r1.cross(r2) >= 0.0 { (x, p1, p2) } else { (x, p2, p1) })
 }
 
-/// An angle as dimensions show it (DIMADEC 0).
+/// An angle as dimensions show it.
 pub fn format_angle(degrees: f64) -> String {
-    format!("{degrees:.0}°")
+    let s = dim_style();
+    format_number(degrees, s.angle_decimals, s.angle_zeros, s.separator) + "°"
 }
 
 /// Text override with `<>` standing for an already formatted value, and
@@ -1718,6 +1768,31 @@ pub fn jogged_primitives(
 #[cfg(test)]
 mod tests {
     use super::plain_text;
+
+    #[test]
+    fn numbers_follow_the_dimension_style() {
+        let says = |style: DimStyle, v: f64| with_dim_style(style, || format_measurement(v));
+        let plain = DEFAULT_DIM_STYLE;
+        assert_eq!(says(plain, 12.5), "12.50");
+        // DIMLFAC, then halves up: 3736.25 * 0.4 is 1494.5.
+        let detail = DimStyle { linear_factor: 0.4, decimals: 0, ..plain };
+        assert_eq!(says(detail, 3736.25), "1495");
+        assert_eq!(says(DimStyle { decimals: 2, ..plain }, 2.675), "2.68", "a half that floats just below");
+        assert_eq!(says(DimStyle { rounding: 5.0, ..plain }, 12.6), "15.00");
+        let zeros = |leading, trailing| DimStyle { zeros: DropZeros { leading, trailing }, decimals: 4, ..plain };
+        assert_eq!(says(zeros(false, true), 30.0), "30");
+        assert_eq!(says(zeros(false, true), 100.25), "100.25");
+        assert_eq!(says(zeros(true, false), 0.5), ".5000");
+        assert_eq!(says(zeros(true, true), 0.5), ".5");
+        assert_eq!(says(zeros(true, true), 0.0), "0");
+        assert_eq!(says(zeros(false, true), -0.00001), "0", "no minus zero");
+        assert_eq!(says(DimStyle { separator: ',', ..plain }, -1.5), "-1,50");
+        // Angles have decimals and zeros of their own.
+        let angle = |style: DimStyle, v: f64| with_dim_style(style, || format_angle(v));
+        assert_eq!(angle(detail, 59.6), "60°", "no length factor");
+        let fine = DimStyle { angle_decimals: 2, angle_zeros: DropZeros { leading: false, trailing: true }, ..plain };
+        assert_eq!((angle(fine, 60.0), angle(fine, 22.5)), ("60°".to_string(), "22.5°".to_string()));
+    }
 
     #[test]
     fn mtext_runs_keep_each_format() {

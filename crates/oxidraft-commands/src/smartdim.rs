@@ -164,6 +164,7 @@ impl SmartDim {
     fn radial(&self, center: Point, radius: f64, diameter: bool, at: Point) -> Geometry {
         let angle = if at.approx_eq(center) { 0.0 } else { center.angle_to(at) };
         Geometry::RadialDimension {
+            style: None,
             center,
             point: center.polar(radius, angle),
             text_at: at,
@@ -280,7 +281,8 @@ impl Command for SmartDim {
             }
             (Stage::Angular { a, b }, Input::Point(at)) => {
                 let (vertex, p1, p2) = Angle::Lines { a, b }.rays(at);
-                let g = Geometry::AngularDimension { vertex, p1, p2, arc: at, text: None, scale: self.scale };
+                let g =
+                    Geometry::AngularDimension { style: None, vertex, p1, p2, arc: at, text: None, scale: self.scale };
                 self.add(ctx, g);
             }
             (Stage::Inner, input) => {
@@ -366,7 +368,15 @@ impl Command for SmartDim {
             Stage::Radial { center, radius, diameter } => vec![self.radial(center, radius, diameter, cursor)],
             Stage::Angular { a, b } => {
                 let (vertex, p1, p2) = Angle::Lines { a, b }.rays(cursor);
-                vec![Geometry::AngularDimension { vertex, p1, p2, arc: cursor, text: None, scale: self.scale }]
+                vec![Geometry::AngularDimension {
+                    style: None,
+                    vertex,
+                    p1,
+                    p2,
+                    arc: cursor,
+                    text: None,
+                    scale: self.scale,
+                }]
             }
             Stage::Inner => self.inner.as_ref().map_or_else(Vec::new, |c| c.preview(cursor)),
             _ => Vec::new(),
@@ -464,11 +474,10 @@ impl Command for DimSpace {
                     Input::Value(v) if v >= 0.0 => v,
                     Input::Value(_) => return Err("Requires 0 or more.".into()),
                     _ => {
-                        let scale = match ctx.doc.entity(base).map(|e| &e.geometry) {
-                            Some(Geometry::Dimension { scale, .. }) => *scale,
-                            _ => 1.0,
-                        };
-                        2.0 * dim_style().text_height * scale
+                        let g = ctx.doc.entity(base).map(|e| &e.geometry);
+                        let scale = g.and_then(Geometry::dim_scale).unwrap_or(1.0);
+                        let style = g.and_then(Geometry::own_dim_style).unwrap_or(dim_style());
+                        2.0 * style.text_height * scale
                     }
                 };
                 let others = self.others.clone();

@@ -640,7 +640,7 @@ impl OxidraftApp {
             Geometry::Dimension { p1, p2, rotation, aligned, text, scale, .. } => {
                 let value = measurement(*p1, *p2, *rotation, *aligned);
                 let mut rows = vec![
-                    ("Measurement", Value::Text(format_measurement(value))),
+                    ("Measurement", Value::Text(e.geometry.in_dim_style(|| format_measurement(value)))),
                     ("Text override", Value::Edit(text.clone().unwrap_or_default())),
                     ("Dim scale", Value::Number(*scale)),
                 ];
@@ -650,12 +650,15 @@ impl OxidraftApp {
                 rows
             }
             Geometry::RadialDimension { center, point, diameter, text, scale, .. } => vec![
-                ("Measurement", Value::Text(radial_value(*center, *point, *diameter))),
+                ("Measurement", Value::Text(e.geometry.in_dim_style(|| radial_value(*center, *point, *diameter)))),
                 ("Text override", Value::Edit(text.clone().unwrap_or_default())),
                 ("Dim scale", Value::Number(*scale)),
             ],
             Geometry::AngularDimension { vertex, p1, p2, text, scale, .. } => vec![
-                ("Measurement", Value::Text(format_angle(angular_measurement(*vertex, *p1, *p2)))),
+                (
+                    "Measurement",
+                    Value::Text(e.geometry.in_dim_style(|| format_angle(angular_measurement(*vertex, *p1, *p2)))),
+                ),
                 ("Text override", Value::Edit(text.clone().unwrap_or_default())),
                 ("Dim scale", Value::Number(*scale)),
             ],

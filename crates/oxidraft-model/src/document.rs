@@ -1834,9 +1834,15 @@ impl Document {
                     g => g.clone(),
                 };
                 if self.is_shown(inner_layer) {
-                    let placed = placement.place(def.base, &geometry);
                     let inner = (be.color, be.linetype.as_str(), be.lineweight);
-                    self.expand_into(&placed, inner_layer, inner, &own, depth + 1, out);
+                    // A dimension keeps saying what it measures in the block,
+                    // whatever size the reference shows it at.
+                    let drawn = || crate::annotation::with_dim_style(self.dim_style, || geometry.primitives());
+                    let parts = geometry.dim_scale().and_then(|_| drawn()).unwrap_or_else(|| vec![geometry.clone()]);
+                    for part in parts {
+                        let placed = placement.place(def.base, &part);
+                        self.expand_into(&placed, inner_layer, inner, &own, depth + 1, out);
+                    }
                 }
             }
         }
@@ -3154,6 +3160,34 @@ mod tests {
         // Undo removes the reference, then the definition.
         assert!(d.undo().is_some() && d.undo().is_some());
         assert!(d.block("DOOR").is_none());
+    }
+
+    #[test]
+    fn a_dimension_in_a_block_says_the_same_at_any_size() {
+        let mut d = Document::new();
+        let dim = Geometry::Dimension {
+            extra: Default::default(),
+            p1: Point::ORIGIN,
+            p2: Point::new(100.0, 0.0),
+            line: Point::new(0.0, 10.0),
+            rotation: 0.0,
+            aligned: false,
+            text: None,
+            scale: 1.0,
+        };
+        d.define_block(Block {
+            name: "DETAIL".into(),
+            base: Point::ORIGIN,
+            entities: vec![BlockEntity::new("0", Color::ByLayer, dim)],
+        });
+        let placement = Placement { scale: 3.0, ..Placement::at(Point::ORIGIN) };
+        let id = d.add(Geometry::Insert { block: "DETAIL".into(), placement, attributes: Vec::new(), clip: None });
+        let drawn = d.expanded(d.entity(id).unwrap());
+        let text = drawn.iter().find_map(|g| match g {
+            Geometry::Text { content, height, .. } => Some((content.as_str(), *height)),
+            _ => None,
+        });
+        assert_eq!(text, Some(("100.00", 7.5)), "three times the size, the same length");
     }
 
     #[test]

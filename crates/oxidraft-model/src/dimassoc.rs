@@ -343,6 +343,7 @@ mod tests {
         let mut doc = Document::new();
         let circle = doc.add(Geometry::Circle { center: Point::new(0.0, 0.0), radius: 5.0 });
         let dim = doc.add(Geometry::RadialDimension {
+            style: None,
             center: Point::new(0.0, 0.0),
             point: Point::new(0.0, 5.0),
             text_at: Point::new(0.0, 8.0),

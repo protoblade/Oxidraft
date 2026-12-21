@@ -154,6 +154,8 @@ pub enum Geometry {
         diameter: bool,
         text: Option<String>,
         scale: f64,
+        /// Its own style, where that isn't the drawing's.
+        style: Option<Box<annotation::DimStyle>>,
     },
     /// An angular dimension (DIMANGULAR): the angle at `vertex`,
     /// counterclockwise from the ray through `p1` to the ray through `p2`,
@@ -165,6 +167,8 @@ pub enum Geometry {
         arc: Point,
         text: Option<String>,
         scale: f64,
+        /// Its own style, where that isn't the drawing's.
+        style: Option<Box<annotation::DimStyle>>,
     },
     /// A multileader: arrowhead at `points[0]`, through the other points,
     /// then a landing and the text.
@@ -249,6 +253,7 @@ pub enum Geometry {
         x_datum: bool,
         text: Option<String>,
         scale: f64,
+        style: Option<Box<annotation::DimStyle>>,
     },
     /// An arc length dimension (DIMARC) of the arc of `radius` about
     /// `center` from `start_angle` to `end_angle`, its dimension arc at
@@ -261,6 +266,7 @@ pub enum Geometry {
         dim_radius: f64,
         text: Option<String>,
         scale: f64,
+        style: Option<Box<annotation::DimStyle>>,
     },
     /// A jogged radius dimension (DIMJOGGED): the radius from `center` to
     /// `point`, drawn from `center_override` with a zigzag at `jog`.
@@ -271,6 +277,7 @@ pub enum Geometry {
         jog: Point,
         text: Option<String>,
         scale: f64,
+        style: Option<Box<annotation::DimStyle>>,
     },
     /// An attribute definition (ATTDEF). In a block, what its references
     /// ask for (`prompt`, offering `default`) and show as attribute `tag`;
@@ -466,14 +473,80 @@ impl Geometry {
     /// Dimensions and leaders as the lines, arrowheads and text they draw.
     /// `None` for everything else.
     pub fn primitives(&self) -> Option<Vec<Geometry>> {
+        self.in_dim_style(|| self.parts())
+    }
+
+    /// A dimension's own style, where that isn't the drawing's.
+    pub fn own_dim_style(&self) -> Option<annotation::DimStyle> {
+        match self {
+            Geometry::Dimension { extra, .. } => extra.style,
+            Geometry::RadialDimension { style, .. }
+            | Geometry::AngularDimension { style, .. }
+            | Geometry::OrdinateDimension { style, .. }
+            | Geometry::ArcLengthDimension { style, .. }
+            | Geometry::JoggedDimension { style, .. } => style.as_deref().copied(),
+            _ => None,
+        }
+    }
+
+    /// Gives a dimension its own style, or the drawing's. `false` if it
+    /// isn't a dimension.
+    pub fn set_own_dim_style(&mut self, own: Option<annotation::DimStyle>) -> bool {
+        match self {
+            Geometry::Dimension { extra, .. } => extra.style = own,
+            Geometry::RadialDimension { style, .. }
+            | Geometry::AngularDimension { style, .. }
+            | Geometry::OrdinateDimension { style, .. }
+            | Geometry::ArcLengthDimension { style, .. }
+            | Geometry::JoggedDimension { style, .. } => *style = own.map(Box::new),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The scale a dimension is drawn at.
+    pub fn dim_scale(&self) -> Option<f64> {
+        match self {
+            Geometry::Dimension { scale, .. }
+            | Geometry::RadialDimension { scale, .. }
+            | Geometry::AngularDimension { scale, .. }
+            | Geometry::OrdinateDimension { scale, .. }
+            | Geometry::ArcLengthDimension { scale, .. }
+            | Geometry::JoggedDimension { scale, .. } => Some(*scale),
+            _ => None,
+        }
+    }
+
+    pub fn dim_scale_mut(&mut self) -> Option<&mut f64> {
+        match self {
+            Geometry::Dimension { scale, .. }
+            | Geometry::RadialDimension { scale, .. }
+            | Geometry::AngularDimension { scale, .. }
+            | Geometry::OrdinateDimension { scale, .. }
+            | Geometry::ArcLengthDimension { scale, .. }
+            | Geometry::JoggedDimension { scale, .. } => Some(scale),
+            _ => None,
+        }
+    }
+
+    /// Runs `f` with a dimension's own style in effect, if it has one:
+    /// what measures it or formats its value.
+    pub fn in_dim_style<T>(&self, f: impl FnOnce() -> T) -> T {
+        match self.own_dim_style() {
+            Some(style) => annotation::with_dim_style(style, f),
+            None => f(),
+        }
+    }
+
+    fn parts(&self) -> Option<Vec<Geometry>> {
         match self {
             Geometry::Dimension { p1, p2, line, rotation, aligned, text, scale, extra } => Some(
                 annotation::dimension_primitives(*p1, *p2, *line, *rotation, *aligned, text.as_deref(), *scale, extra),
             ),
-            Geometry::RadialDimension { center, point, text_at, diameter, text, scale } => {
+            Geometry::RadialDimension { center, point, text_at, diameter, text, scale, .. } => {
                 Some(annotation::radial_primitives(*center, *point, *text_at, *diameter, text.as_deref(), *scale))
             }
-            Geometry::AngularDimension { vertex, p1, p2, arc, text, scale } => {
+            Geometry::AngularDimension { vertex, p1, p2, arc, text, scale, .. } => {
                 Some(annotation::angular_primitives(*vertex, *p1, *p2, *arc, text.as_deref(), *scale))
             }
             Geometry::Leader { points, content, scale, more, blocks } => {
@@ -485,21 +558,21 @@ impl Geometry {
             Geometry::Tolerance { position, height, rotation, content } => {
                 Some(annotation::tolerance_primitives(*position, *height, *rotation, content))
             }
-            Geometry::OrdinateDimension { feature, leader_end, x_datum, text, scale } => {
+            Geometry::OrdinateDimension { feature, leader_end, x_datum, text, scale, .. } => {
                 Some(annotation::ordinate_primitives(*feature, *leader_end, *x_datum, text.as_deref(), *scale))
             }
-            Geometry::ArcLengthDimension { center, radius, start_angle, end_angle, dim_radius, text, scale } => {
-                Some(annotation::arc_length_primitives(
-                    *center,
-                    *radius,
-                    *start_angle,
-                    *end_angle,
-                    *dim_radius,
-                    text.as_deref(),
-                    *scale,
-                ))
-            }
-            Geometry::JoggedDimension { center, point, center_override, jog, text, scale } => {
+            Geometry::ArcLengthDimension {
+                center, radius, start_angle, end_angle, dim_radius, text, scale, ..
+            } => Some(annotation::arc_length_primitives(
+                *center,
+                *radius,
+                *start_angle,
+                *end_angle,
+                *dim_radius,
+                text.as_deref(),
+                *scale,
+            )),
+            Geometry::JoggedDimension { center, point, center_override, jog, text, scale, .. } => {
                 Some(annotation::jogged_primitives(*center, *point, *center_override, *jog, text.as_deref(), *scale))
             }
             Geometry::AttributeDefinition { tag, position, height, rotation, attach, look, .. } => {
@@ -890,14 +963,17 @@ impl Geometry {
                 rotation: mapped_angle(f, *position, *rotation),
                 content: content.clone(),
             },
-            Geometry::OrdinateDimension { feature, leader_end, x_datum, text, scale } => Geometry::OrdinateDimension {
-                feature: f(*feature),
-                leader_end: f(*leader_end),
-                x_datum: *x_datum,
-                text: text.clone(),
-                scale: *scale,
-            },
-            Geometry::ArcLengthDimension { center, radius, start_angle, end_angle, dim_radius, text, scale } => {
+            Geometry::OrdinateDimension { feature, leader_end, x_datum, text, scale, style } => {
+                Geometry::OrdinateDimension {
+                    feature: f(*feature),
+                    leader_end: f(*leader_end),
+                    x_datum: *x_datum,
+                    text: text.clone(),
+                    scale: *scale,
+                    style: style.clone(),
+                }
+            }
+            Geometry::ArcLengthDimension { center, radius, start_angle, end_angle, dim_radius, text, scale, style } => {
                 // The arc's ends where they're sent: its angles follow.
                 let (a, b) = (f(center.polar(*radius, *start_angle)), f(center.polar(*radius, *end_angle)));
                 let c = f(*center);
@@ -910,9 +986,10 @@ impl Geometry {
                     dim_radius: dim_radius * length_factor,
                     text: text.clone(),
                     scale: *scale,
+                    style: style.clone(),
                 }
             }
-            Geometry::JoggedDimension { center, point, center_override, jog, text, scale } => {
+            Geometry::JoggedDimension { center, point, center_override, jog, text, scale, style } => {
                 Geometry::JoggedDimension {
                     center: f(*center),
                     point: f(*point),
@@ -920,6 +997,7 @@ impl Geometry {
                     jog: f(*jog),
                     text: text.clone(),
                     scale: *scale,
+                    style: style.clone(),
                 }
             }
             Geometry::AttributeDefinition {
@@ -1007,16 +1085,19 @@ impl Geometry {
                 text: text.clone(),
                 scale: scale * length_factor,
             },
-            Geometry::RadialDimension { center, point, text_at, diameter, text, scale } => Geometry::RadialDimension {
-                center: f(*center),
-                point: f(*point),
-                text_at: f(*text_at),
-                diameter: *diameter,
-                text: text.clone(),
-                scale: scale * length_factor,
-            },
+            Geometry::RadialDimension { center, point, text_at, diameter, text, scale, style } => {
+                Geometry::RadialDimension {
+                    center: f(*center),
+                    point: f(*point),
+                    text_at: f(*text_at),
+                    diameter: *diameter,
+                    text: text.clone(),
+                    scale: scale * length_factor,
+                    style: style.clone(),
+                }
+            }
             // A reflection turns counterclockwise into clockwise: swap the rays.
-            Geometry::AngularDimension { vertex, p1, p2, arc, text, scale } => {
+            Geometry::AngularDimension { vertex, p1, p2, arc, text, scale, style } => {
                 let (p1, p2) = if flips { (p2, p1) } else { (p1, p2) };
                 Geometry::AngularDimension {
                     vertex: f(*vertex),
@@ -1025,6 +1106,7 @@ impl Geometry {
                     arc: f(*arc),
                     text: text.clone(),
                     scale: scale * length_factor,
+                    style: style.clone(),
                 }
             }
             Geometry::Leader { points, content, scale, more, blocks } => Geometry::Leader {
@@ -1113,13 +1195,16 @@ impl Geometry {
             Geometry::Wipeout { points } => Geometry::Wipeout { points: points.iter().map(|p| shift(*p)).collect() },
             Geometry::AttributeDefinition { position, .. } => self.translated(shift(*position) - *position),
             Geometry::Tolerance { position, .. } => self.translated(shift(*position) - *position),
-            Geometry::OrdinateDimension { feature, leader_end, x_datum, text, scale } => Geometry::OrdinateDimension {
-                feature: shift(*feature),
-                leader_end: shift(*leader_end),
-                x_datum: *x_datum,
-                text: text.clone(),
-                scale: *scale,
-            },
+            Geometry::OrdinateDimension { feature, leader_end, x_datum, text, scale, style } => {
+                Geometry::OrdinateDimension {
+                    feature: shift(*feature),
+                    leader_end: shift(*leader_end),
+                    x_datum: *x_datum,
+                    text: text.clone(),
+                    scale: *scale,
+                    style: style.clone(),
+                }
+            }
             Geometry::ArcLengthDimension { center, .. } => self.translated(shift(*center) - *center),
             Geometry::JoggedDimension { center, .. } => self.translated(shift(*center) - *center),
             Geometry::Viewport { center, .. } => self.translated(shift(*center) - *center),
@@ -1135,21 +1220,25 @@ impl Geometry {
                 text: text.clone(),
                 scale: *scale,
             },
-            Geometry::RadialDimension { center, point, text_at, diameter, text, scale } => Geometry::RadialDimension {
-                center: shift(*center),
-                point: shift(*point),
-                text_at: shift(*text_at),
-                diameter: *diameter,
-                text: text.clone(),
-                scale: *scale,
-            },
-            Geometry::AngularDimension { vertex, p1, p2, arc, text, scale } => Geometry::AngularDimension {
+            Geometry::RadialDimension { center, point, text_at, diameter, text, scale, style } => {
+                Geometry::RadialDimension {
+                    center: shift(*center),
+                    point: shift(*point),
+                    text_at: shift(*text_at),
+                    diameter: *diameter,
+                    text: text.clone(),
+                    scale: *scale,
+                    style: style.clone(),
+                }
+            }
+            Geometry::AngularDimension { vertex, p1, p2, arc, text, scale, style } => Geometry::AngularDimension {
                 vertex: shift(*vertex),
                 p1: shift(*p1),
                 p2: shift(*p2),
                 arc: shift(*arc),
                 text: text.clone(),
                 scale: *scale,
+                style: style.clone(),
             },
             Geometry::Leader { points, content, scale, more, blocks } => Geometry::Leader {
                 more: more.iter().map(|p| shift(*p)).collect(),
@@ -1297,7 +1386,7 @@ impl Geometry {
                     scale: *scale,
                 }
             }
-            (Geometry::RadialDimension { center, point, text_at, diameter, text, scale }, i) => {
+            (Geometry::RadialDimension { center, point, text_at, diameter, text, scale, style }, i) => {
                 let mut pts = [*center, *point, *text_at];
                 pts[i.min(2)] = to;
                 Geometry::RadialDimension {
@@ -1307,9 +1396,10 @@ impl Geometry {
                     diameter: *diameter,
                     text: text.clone(),
                     scale: *scale,
+                    style: style.clone(),
                 }
             }
-            (Geometry::AngularDimension { vertex, p1, p2, arc, text, scale }, i) => {
+            (Geometry::AngularDimension { vertex, p1, p2, arc, text, scale, style }, i) => {
                 let mut pts = [*vertex, *p1, *p2, *arc];
                 pts[i.min(3)] = to;
                 Geometry::AngularDimension {
@@ -1319,6 +1409,7 @@ impl Geometry {
                     arc: pts[3],
                     text: text.clone(),
                     scale: *scale,
+                    style: style.clone(),
                 }
             }
             // Its own points first, then the added arrowheads (as the grips list them).
@@ -1336,15 +1427,18 @@ impl Geometry {
             (Geometry::AttributeDefinition { position, .. }, _) => self.translated(to - *position),
             (Geometry::Tolerance { position, .. }, _) => self.translated(to - *position),
             (Geometry::OrdinateDimension { feature, .. }, 0) => self.translated(to - *feature),
-            (Geometry::OrdinateDimension { feature, x_datum, text, scale, .. }, _) => Geometry::OrdinateDimension {
-                feature: *feature,
-                leader_end: to,
-                x_datum: *x_datum,
-                text: text.clone(),
-                scale: *scale,
-            },
+            (Geometry::OrdinateDimension { feature, x_datum, text, scale, style, .. }, _) => {
+                Geometry::OrdinateDimension {
+                    feature: *feature,
+                    leader_end: to,
+                    x_datum: *x_datum,
+                    text: text.clone(),
+                    scale: *scale,
+                    style: style.clone(),
+                }
+            }
             (Geometry::ArcLengthDimension { center, .. }, 0) => self.translated(to - *center),
-            (Geometry::ArcLengthDimension { center, radius, start_angle, end_angle, text, scale, .. }, _) => {
+            (Geometry::ArcLengthDimension { center, radius, start_angle, end_angle, text, scale, style, .. }, _) => {
                 Geometry::ArcLengthDimension {
                     center: *center,
                     radius: *radius,
@@ -1353,9 +1447,10 @@ impl Geometry {
                     dim_radius: center.distance(to),
                     text: text.clone(),
                     scale: *scale,
+                    style: style.clone(),
                 }
             }
-            (Geometry::JoggedDimension { center, point, center_override, jog, text, scale }, i) => {
+            (Geometry::JoggedDimension { center, point, center_override, jog, text, scale, style }, i) => {
                 let (mut o, mut j) = (*center_override, *jog);
                 match i {
                     0 => o = to,
@@ -1369,6 +1464,7 @@ impl Geometry {
                     jog: j,
                     text: text.clone(),
                     scale: *scale,
+                    style: style.clone(),
                 }
             }
             (Geometry::Wipeout { points }, i) => {

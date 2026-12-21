@@ -30,6 +30,10 @@ fn value(label: &str, v: impl std::fmt::Display) -> String {
 
 /// The lines LIST prints for one object.
 pub(crate) fn describe(e: &Entity) -> Vec<String> {
+    e.geometry.in_dim_style(|| lines(e))
+}
+
+fn lines(e: &Entity) -> Vec<String> {
     let g = &e.geometry;
     let mut out = vec![
         format!("{:>20}  Layer: \"{}\"", g.name().to_uppercase(), e.layer),

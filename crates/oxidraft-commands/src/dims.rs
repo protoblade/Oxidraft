@@ -4,8 +4,8 @@ use oxidraft_geom::Point;
 use oxidraft_model::{
     EntityId, Geometry,
     annotation::{
-        BASELINE_SPACING, angle_around, angular_measurement, dimension_text, format_angle, format_measurement,
-        measurement, radial_value, two_line_angle,
+        BASELINE_SPACING, DimExtra, DimStyle, angle_around, angular_measurement, dimension_text, format_angle,
+        format_measurement, measurement, radial_value, two_line_angle,
     },
 };
 
@@ -55,6 +55,7 @@ impl DimRadial {
     fn geometry(&self, center: Point, radius: f64, at: Point) -> Geometry {
         let angle = if at.approx_eq(center) { 0.0 } else { center.angle_to(at) };
         Geometry::RadialDimension {
+            style: None,
             center,
             point: center.polar(radius, angle),
             text_at: at,
@@ -183,7 +184,7 @@ impl Default for DimAngular {
 impl DimAngular {
     fn geometry(&self, angle: Angle, at: Point) -> Geometry {
         let (vertex, p1, p2) = angle.rays(at);
-        Geometry::AngularDimension { vertex, p1, p2, arc: at, text: self.text.clone(), scale: self.scale }
+        Geometry::AngularDimension { style: None, vertex, p1, p2, arc: at, text: self.text.clone(), scale: self.scale }
     }
 }
 
@@ -297,13 +298,17 @@ struct Base {
     p2: Point,
     line: Point,
     rotation: f64,
+    /// Its own style and scale, which the next ones have too.
+    style: Option<DimStyle>,
+    scale: f64,
 }
 
 impl Base {
     fn of(g: &Geometry) -> Option<Base> {
         match *g {
-            Geometry::Dimension { p1, p2, line, rotation, aligned, .. } => {
-                Some(Base { p1, p2, line, rotation: if aligned { p1.angle_to(p2) } else { rotation } })
+            Geometry::Dimension { p1, p2, line, rotation, aligned, scale, .. } => {
+                let rotation = if aligned { p1.angle_to(p2) } else { rotation };
+                Some(Base { p1, p2, line, rotation, style: g.own_dim_style(), scale })
             }
             _ => None,
         }
@@ -318,12 +323,11 @@ pub struct DimChain {
     base: Option<Base>,
     /// Earlier bases, for Undo.
     history: Vec<Base>,
-    scale: f64,
 }
 
 impl DimChain {
     pub fn continued() -> Self {
-        Self { baseline: false, selecting: false, base: None, history: Vec::new(), scale: 1.0 }
+        Self { baseline: false, selecting: false, base: None, history: Vec::new() }
     }
 
     pub fn baseline() -> Self {
@@ -338,29 +342,24 @@ impl DimChain {
         // One DIMDLI further out from the measured points.
         let n = Point::ORIGIN.polar(1.0, base.rotation + 90.0);
         let side = if (base.line - base.p1).dot(n) < 0.0 { -1.0 } else { 1.0 };
-        Base { p2: p, line: base.line + n * (side * BASELINE_SPACING * self.scale), ..base }
+        Base { p2: p, line: base.line + n * (side * BASELINE_SPACING * base.scale), ..base }
     }
 
-    fn geometry(&self, b: Base) -> Geometry {
+    fn geometry(b: Base) -> Geometry {
         Geometry::Dimension {
-            extra: Default::default(),
+            extra: Box::new(DimExtra { style: b.style, ..Default::default() }),
             p1: b.p1,
             p2: b.p2,
             line: b.line,
             rotation: b.rotation,
             aligned: false,
             text: None,
-            scale: self.scale,
+            scale: b.scale,
         }
     }
 }
 
 impl Command for DimChain {
-    fn start(&mut self, vars: &Vars) -> Option<String> {
-        self.scale = vars.dim_scale;
-        None
-    }
-
     fn prompt(&self) -> Prompt {
         if self.selecting {
             let what = if self.baseline { "base" } else { "continued" };
@@ -388,9 +387,10 @@ impl Command for DimChain {
                 let latest = || ctx.doc.entities().filter_map(|e| Base::of(&e.geometry)).last();
                 let base = self.base.or_else(latest).ok_or("No linear dimension to continue; draw one first.")?;
                 let next = self.next(base, p);
-                ctx.doc.add(self.geometry(next));
+                let g = Self::geometry(next);
                 let value = measurement(next.p1, next.p2, next.rotation, false);
-                ctx.messages.push(format!("Dimension text = {}", dimension_text(None, value)));
+                ctx.messages.push(format!("Dimension text = {}", g.in_dim_style(|| dimension_text(None, value))));
+                ctx.doc.add(g);
                 self.history.push(base);
                 self.base = Some(next);
             }
@@ -410,7 +410,7 @@ impl Command for DimChain {
 
     fn preview(&self, cursor: Point) -> Vec<Geometry> {
         match self.base {
-            Some(base) if !self.selecting => vec![self.geometry(self.next(base, cursor))],
+            Some(base) if !self.selecting => vec![Self::geometry(self.next(base, cursor))],
             _ => Vec::new(),
         }
     }

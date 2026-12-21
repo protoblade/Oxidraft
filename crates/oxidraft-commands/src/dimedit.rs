@@ -5,7 +5,7 @@
 use oxidraft_geom::{Point, Segment, curve::Seg};
 use oxidraft_model::{
     EntityId, Geometry,
-    annotation::{DimExtra, Inspection, InspectionShape},
+    annotation::{DEFAULT_DIM_STYLE, DimExtra, DimStyle, DropZeros, Inspection, InspectionShape},
 };
 
 use crate::{Command, Ctx, Input, Prompt, Step};
@@ -237,16 +237,18 @@ fn auto_breaks(ctx: &Ctx, id: EntityId, only: Option<EntityId>) -> Vec<(Point, P
         return Vec::new();
     };
     let plain = DimExtra { breaks: Vec::new(), ..(**extra).clone() };
-    let prims = oxidraft_model::annotation::dimension_primitives(
-        *p1,
-        *p2,
-        *line,
-        *rotation,
-        *aligned,
-        text.as_deref(),
-        *scale,
-        &plain,
-    );
+    let prims = e.geometry.in_dim_style(|| {
+        oxidraft_model::annotation::dimension_primitives(
+            *p1,
+            *p2,
+            *line,
+            *rotation,
+            *aligned,
+            text.as_deref(),
+            *scale,
+            &plain,
+        )
+    });
     let lines: Vec<Segment> = prims
         .iter()
         .filter_map(|g| if let Geometry::Line { start, end } = g { Some(Segment::new(*start, *end)) } else { None })
@@ -529,28 +531,39 @@ impl Command for DimJogLine {
 }
 
 /// The dimension variables DIMOVERRIDE can set on a dimension.
-const OVERRIDABLE: &[&str] = &["DIMTXT", "DIMASZ", "DIMEXO", "DIMEXE", "DIMGAP", "DIMDEC"];
+const OVERRIDABLE: &[&str] =
+    &["DIMTXT", "DIMASZ", "DIMEXO", "DIMEXE", "DIMGAP", "DIMDEC", "DIMLFAC", "DIMRND", "DIMZIN"];
 
-fn set_variable(style: &mut oxidraft_model::annotation::DimStyle, name: &str, v: f64) -> Result<(), String> {
+fn set_variable(style: &mut DimStyle, name: &str, v: f64) -> Result<(), String> {
+    let whole = |most: f64| (0.0..=most).contains(&v) && v.fract() == 0.0;
     match name {
         "DIMTXT" if v > 0.0 => style.text_height = v,
         "DIMASZ" if v >= 0.0 => style.arrow_size = v,
         "DIMEXO" if v >= 0.0 => style.ext_offset = v,
         "DIMEXE" if v >= 0.0 => style.ext_beyond = v,
         "DIMGAP" => style.gap = v,
-        "DIMDEC" if (0.0..=8.0).contains(&v) && v.fract() == 0.0 => style.decimals = v as usize,
+        "DIMDEC" if whole(8.0) => style.decimals = v as usize,
+        "DIMLFAC" if v > 0.0 => style.linear_factor = v,
+        "DIMRND" if v >= 0.0 => style.rounding = v,
+        // 4 for the zero before the point, 8 for those at the end.
+        "DIMZIN" if whole(15.0) => {
+            style.zeros = DropZeros { leading: v as u8 & 4 != 0, trailing: v as u8 & 8 != 0 };
+        }
         _ => return Err(format!("Invalid value for {name}.")),
     }
     Ok(())
 }
 
-fn variable(style: &oxidraft_model::annotation::DimStyle, name: &str) -> String {
+fn variable(style: &DimStyle, name: &str) -> String {
     match name {
         "DIMTXT" => format!("{:.4}", style.text_height),
         "DIMASZ" => format!("{:.4}", style.arrow_size),
         "DIMEXO" => format!("{:.4}", style.ext_offset),
         "DIMEXE" => format!("{:.4}", style.ext_beyond),
         "DIMGAP" => format!("{:.4}", style.gap),
+        "DIMLFAC" => format!("{:.4}", style.linear_factor),
+        "DIMRND" => format!("{:.4}", style.rounding),
+        "DIMZIN" => (u8::from(style.zeros.leading) * 4 + u8::from(style.zeros.trailing) * 8).to_string(),
         _ => style.decimals.to_string(),
     }
 }
@@ -564,17 +577,32 @@ enum OverrideStage {
 }
 
 /// DIMOVERRIDE (DOV): dimension variables set on the selected dimensions
-/// alone (DIMTXT, DIMASZ, DIMEXO, DIMEXE, DIMGAP, DIMDEC), or Cleared.
+/// alone ([`OVERRIDABLE`]), or Cleared.
 pub struct DimOverride {
     stage: OverrideStage,
-    style: oxidraft_model::annotation::DimStyle,
-    changed: bool,
+    /// The drawing's style with the new values, to show.
+    style: DimStyle,
+    changed: Vec<(String, f64)>,
 }
 
 impl Default for DimOverride {
     fn default() -> Self {
-        Self { stage: OverrideStage::Name, style: oxidraft_model::annotation::DEFAULT_DIM_STYLE, changed: false }
+        Self { stage: OverrideStage::Name, style: DEFAULT_DIM_STYLE, changed: Vec::new() }
     }
+}
+
+/// Gives the dimensions among `ids` the style `f` makes of their own (or
+/// the drawing's), and says how many there were.
+fn restyle(ctx: &mut Ctx, ids: &[EntityId], f: &dyn Fn(DimStyle) -> DimStyle) -> usize {
+    let drawing = ctx.doc.dim_style();
+    let mut count = 0;
+    for id in ids {
+        ctx.doc.update(*id, |e| {
+            let style = f(e.geometry.own_dim_style().unwrap_or(drawing));
+            count += usize::from(e.geometry.set_own_dim_style((style != drawing).then_some(style)));
+        });
+    }
+    count
 }
 
 impl Command for DimOverride {
@@ -585,7 +613,7 @@ impl Command for DimOverride {
 
     fn prompt(&self) -> Prompt {
         match &self.stage {
-            OverrideStage::Name if self.changed => Prompt::new("Enter dimension variable name to override"),
+            OverrideStage::Name if !self.changed.is_empty() => Prompt::new("Enter dimension variable name to override"),
             OverrideStage::Name => {
                 Prompt::new("Enter dimension variable name to override").with_keywords(&["Clear overrides"])
             }
@@ -601,26 +629,37 @@ impl Command for DimOverride {
             (OverrideStage::Name, Input::Keyword(_)) => self.stage = OverrideStage::Clear,
             (OverrideStage::Name, Input::Text(t)) => {
                 let name = t.trim().to_ascii_uppercase();
+                // Text is wanted here, so the option comes as such.
+                if self.changed.is_empty() && !name.is_empty() && "CLEAR OVERRIDES".starts_with(&name) {
+                    self.stage = OverrideStage::Clear;
+                    return Ok(Step::Continue);
+                }
                 if !OVERRIDABLE.contains(&name.as_str()) {
                     return Err(format!("Can override {}.", OVERRIDABLE.join(", ")));
                 }
                 self.stage = OverrideStage::Value(name);
             }
-            (OverrideStage::Name, Input::Enter) if self.changed => self.stage = OverrideStage::Select,
+            (OverrideStage::Name, Input::Enter) if !self.changed.is_empty() => self.stage = OverrideStage::Select,
             (OverrideStage::Value(name), Input::Value(v)) => {
                 set_variable(&mut self.style, &name, v)?;
-                self.changed = true;
+                self.changed.push((name, v));
                 self.stage = OverrideStage::Name;
             }
             (OverrideStage::Value(_), Input::Enter) => self.stage = OverrideStage::Name,
             (OverrideStage::Select, Input::Selection(s)) => {
-                let style = self.style;
-                let n = s.ids.iter().filter(|id| change(ctx, **id, &|x, _| x.style = Some(style))).count();
+                // The rest stays as each dimension has it.
+                let n = restyle(ctx, &s.ids, &|mut style| {
+                    self.changed.iter().for_each(|(name, v)| set_variable(&mut style, name, *v).unwrap_or_default());
+                    style
+                });
                 ctx.messages.push(format!("{n} dimension(s) overridden."));
                 return Ok(Step::Done);
             }
             (OverrideStage::Clear, Input::Selection(s)) => {
-                let n = s.ids.iter().filter(|id| change(ctx, **id, &|x, _| x.style = None)).count();
+                // Its length factor belongs to what it measures: without it,
+                // a detail's dimensions would state wrong lengths.
+                let drawing = ctx.doc.dim_style();
+                let n = restyle(ctx, &s.ids, &|own| DimStyle { linear_factor: own.linear_factor, ..drawing });
                 ctx.messages.push(format!("{n} dimension(s) cleared."));
                 return Ok(Step::Done);
             }
@@ -651,7 +690,8 @@ impl Command for DimUpdate {
 
     fn input(&mut self, input: Input, ctx: &mut Ctx) -> Result<Step, String> {
         let Input::Selection(s) = input else { return Ok(Step::Done) };
-        let n = s.ids.iter().filter(|id| change(ctx, **id, &|x, _| x.style = None)).count();
+        let drawing = ctx.doc.dim_style();
+        let n = restyle(ctx, &s.ids, &|_| drawing);
         ctx.messages.push(format!("{n} dimension(s) updated to the current style."));
         Ok(Step::Done)
     }
@@ -817,7 +857,10 @@ impl Command for DimInspect {
 mod tests {
     use crate::Engine;
     use oxidraft_geom::Point;
-    use oxidraft_model::{Document, Geometry, annotation::DimExtra};
+    use oxidraft_model::{
+        Document, Geometry,
+        annotation::{DimExtra, DimStyle},
+    };
 
     fn run(e: &mut Engine, d: &mut Document, inputs: &[&str]) {
         e.dynamic_input = false;
@@ -903,6 +946,45 @@ mod tests {
         assert_eq!(extra(&d).0.style.map(|s| s.text_height), Some(5.0));
         run(&mut e, &mut d, &["dimupdate", "all", ""]);
         assert_eq!(extra(&d).0.style, None);
+    }
+
+    #[test]
+    fn a_details_dimensions_keep_their_length_factor() {
+        let (mut e, mut d) = (Engine::new(), doc());
+        let drawing = d.dim_style();
+        let detail = DimStyle { linear_factor: 0.1, decimals: 0, ..drawing };
+        let circle = d.add(Geometry::RadialDimension {
+            center: Point::new(100.0, 0.0),
+            point: Point::new(150.0, 0.0),
+            text_at: Point::new(160.0, 0.0),
+            diameter: false,
+            text: None,
+            scale: 1.0,
+            style: Some(Box::new(detail)),
+        });
+        let linear = d.entities().find(|x| matches!(x.geometry, Geometry::Dimension { .. })).unwrap().id;
+        d.begin("X");
+        d.update(linear, |x| assert!(x.geometry.set_own_dim_style(Some(detail))));
+        d.commit();
+        let own = |d: &Document, id| d.entity(id).unwrap().geometry.own_dim_style();
+        // Overriding one variable leaves the rest, on every kind.
+        run(&mut e, &mut d, &["dimoverride", "dimtxt", "5", "", "all", ""]);
+        let bigger = DimStyle { text_height: 5.0, ..detail };
+        assert_eq!((own(&d, linear), own(&d, circle)), (Some(bigger), Some(bigger)));
+        // A continued dimension is of the same detail.
+        run(&mut e, &mut d, &["dimcontinue", "s"]);
+        click(&mut e, &mut d, 25.0, 10.0);
+        run(&mut e, &mut d, &["60,0", ""]);
+        let last = d.entities().last().unwrap().id;
+        assert_ne!(last, circle);
+        assert_eq!(own(&d, last), Some(bigger));
+        assert!(e.history().iter().any(|m| m == "Dimension text = 2"), "20 * 0.1");
+        // Cleared of overrides it still says how long the thing is.
+        run(&mut e, &mut d, &["dimoverride", "c", "all", ""]);
+        assert_eq!(own(&d, linear), Some(DimStyle { linear_factor: 0.1, ..drawing }));
+        // DIMUPDATE gives it the drawing's style, all of it.
+        run(&mut e, &mut d, &["dimupdate", "all", ""]);
+        assert_eq!((own(&d, linear), own(&d, circle)), (None, None));
     }
 
     #[test]

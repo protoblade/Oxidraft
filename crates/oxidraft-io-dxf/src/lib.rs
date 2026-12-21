@@ -23,6 +23,7 @@ mod acad_styles;
 mod array_xdata;
 mod clip_dxf;
 mod dim_xdata;
+mod dimstyle_dxf;
 mod hatch_dxf;
 mod layout_dxf;
 mod leader_xdata;
@@ -307,6 +308,8 @@ impl Exporter {
 
     /// DXF entities for one object.
     fn entities(&mut self, g: &Geometry, layer: &str) -> Vec<EntityType> {
+        // A length as a dimension's style multiplies it.
+        let shown = |v: f64| v * g.in_dim_style(|| oxidraft_model::annotation::dim_style().linear_factor);
         match g {
             Geometry::Point { position } => {
                 vec![EntityType::ModelPoint(dxf::entities::ModelPoint::new(to_dxf(*position)))]
@@ -441,7 +444,9 @@ impl Exporter {
                         } else {
                             DimensionType::RotatedHorizontalOrVertical
                         },
-                        actual_measurement: oxidraft_model::annotation::measurement(*p1, *p2, *rotation, *aligned),
+                        actual_measurement: shown(oxidraft_model::annotation::measurement(
+                            *p1, *p2, *rotation, *aligned,
+                        )),
                         text: text.clone().unwrap_or_default(),
                         // Text moved (DIMTEDIT) or turned from along the line.
                         is_at_user_defined_location: extra.text_at.is_some(),
@@ -472,13 +477,13 @@ impl Exporter {
                 // A diameter runs from the point on the circle to the opposite one.
                 vec![if *diameter {
                     EntityType::DiameterDimension(dxf::entities::DiameterDimension {
-                        dimension_base: base(*center * 2.0 - *point, DimensionType::Diameter, 2.0 * r),
+                        dimension_base: base(*center * 2.0 - *point, DimensionType::Diameter, shown(2.0 * r)),
                         definition_point_2: to_dxf(*point),
                         ..Default::default()
                     })
                 } else {
                     EntityType::RadialDimension(dxf::entities::RadialDimension {
-                        dimension_base: base(*center, DimensionType::Radius, r),
+                        dimension_base: base(*center, DimensionType::Radius, shown(r)),
                         definition_point_2: to_dxf(*point),
                         ..Default::default()
                     })
@@ -545,7 +550,7 @@ impl Exporter {
                     definition_point_1: to_dxf(Point::ORIGIN),
                     text_mid_point: to_dxf(text_mid.unwrap_or(*leader_end)),
                     dimension_type: DimensionType::Ordinate,
-                    actual_measurement: if *x_datum { feature.x } else { feature.y },
+                    actual_measurement: shown(if *x_datum { feature.x } else { feature.y }),
                     text: text.clone().unwrap_or_default(),
                     ..Default::default()
                 };
@@ -1290,7 +1295,8 @@ fn build(doc: &Document) -> Built {
     if doc.all_entities().any(|e| matches!(e.geometry, Geometry::Leader { .. } | Geometry::Table { .. })) {
         apps.extend([leader_xdata::APP, leader_xdata::PART_APP, table_xdata::APP]);
     }
-    let dims: Vec<_> = doc.all_entities().flat_map(|e| dim_xdata::xdata(&e.geometry)).collect();
+    let in_blocks = doc.blocks().flat_map(|b| b.entities.iter().map(|e| &e.geometry));
+    let dims: Vec<_> = doc.all_entities().map(|e| &e.geometry).chain(in_blocks).flat_map(dim_xdata::xdata).collect();
     for x in &dims {
         if !apps.contains(&x.application_name.as_str()) {
             apps.push(match x.application_name.as_str() {
@@ -1413,6 +1419,7 @@ fn build(doc: &Document) -> Built {
         let mut entities = Vec::new();
         for be in &b.entities {
             for mut de in ex.entity(&be.geometry, &be.layer, be.color, &be.linetype, be.lineweight) {
+                de.common.x_data.extend(dim_xdata::xdata(&be.geometry));
                 // A reference in a block keeps its attributes too.
                 add_attributes(&mut drawing, &mut de, &be.geometry, &mut block_styles);
                 if is_clipped(&de, &be.geometry) {
@@ -1775,6 +1782,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
             }
         }
         EntityType::OrdinateDimension(d) => Geometry::OrdinateDimension {
+            style: None,
             feature: from_dxf(&d.definition_point_2),
             leader_end: from_dxf(&d.definition_point_3),
             x_datum: d.dimension_base.is_ordinate_x_type,
@@ -1782,6 +1790,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
             scale: 1.0,
         },
         EntityType::RadialDimension(d) => Geometry::RadialDimension {
+            style: None,
             center: from_dxf(&d.dimension_base.definition_point_1),
             point: from_dxf(&d.definition_point_2),
             text_at: from_dxf(&d.dimension_base.text_mid_point),
@@ -1792,6 +1801,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
         EntityType::DiameterDimension(d) => {
             let point = from_dxf(&d.definition_point_2);
             Geometry::RadialDimension {
+                style: None,
                 center: point.midpoint(from_dxf(&d.dimension_base.definition_point_1)),
                 point,
                 text_at: from_dxf(&d.dimension_base.text_mid_point),
@@ -1815,7 +1825,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
                 let (p1, p2) = angle_around(p4, p2, p3, arc);
                 (p4, p1, p2, arc)
             };
-            Geometry::AngularDimension { vertex, p1, p2, arc, text: dimension_override(base), scale: 1.0 }
+            Geometry::AngularDimension { style: None, vertex, p1, p2, arc, text: dimension_override(base), scale: 1.0 }
         }
         // A 2D SOLID: its corners go 1-2-4-3 around; a triangle repeats the third.
         EntityType::Solid(s) => {
@@ -1857,6 +1867,38 @@ fn dimension_override(base: &dxf::entities::DimensionBase) -> Option<String> {
     Some(base.text.clone()).filter(|t| !t.is_empty() && t != "<>")
 }
 
+/// A dimension's own style: the one it names with what it overrides,
+/// where that isn't the drawing's.
+fn style_dimension(
+    g: &mut Geometry,
+    e: &DxfEntity,
+    styles: &dimstyle_dxf::Styles,
+    drawing: oxidraft_model::annotation::DimStyle,
+    paper: bool,
+) {
+    let base = match &e.specific {
+        EntityType::RotatedDimension(d) => &d.dimension_base,
+        EntityType::RadialDimension(d) => &d.dimension_base,
+        EntityType::DiameterDimension(d) => &d.dimension_base,
+        EntityType::AngularThreePointDimension(d) => &d.dimension_base,
+        EntityType::OrdinateDimension(d) => &d.dimension_base,
+        _ => return,
+    };
+    let plain = dimstyle_dxf::Style { style: drawing, scale: 1.0 };
+    let mut own = styles.named(&base.dimension_style_name).unwrap_or(plain);
+    own.set_all(&dim_xdata::overrides(&e.common.x_data));
+    // A negative factor counts in paper space only.
+    let factor = own.style.linear_factor;
+    own.style.linear_factor = if factor < 0.0 && !paper { 1.0 } else { factor.abs() };
+    if let Some(scale) = g.dim_scale_mut() {
+        *scale = own.scale;
+    }
+    g.set_own_dim_style((own.style != drawing).then_some(own.style));
+    if let Geometry::Dimension { extra, .. } = g {
+        dim_xdata::read(&e.common.x_data, extra);
+    }
+}
+
 /// Nothing read is only a template now: attribute definitions are
 /// objects of their own.
 fn is_template(_e: &EntityType) -> bool {
@@ -1883,6 +1925,7 @@ struct Raw {
     layouts: layout_dxf::RawLayouts,
     /// Complex linetypes' shapes and texts, by linetype name in capitals.
     linetypes: HashMap<String, Vec<oxidraft_model::Embedded>>,
+    dim_styles: dimstyle_dxf::Styles,
 }
 
 /// WIPEOUT boundaries as the file has them, to put right what the dxf
@@ -1948,7 +1991,8 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
     let h = &drawing.header;
     let positive = |v: f64, default: f64| if v > 0.0 && v.is_finite() { v } else { default };
     let d = oxidraft_model::annotation::DEFAULT_DIM_STYLE;
-    doc.set_dim_style(oxidraft_model::annotation::DimStyle {
+    let dim_styles = raw.dim_styles;
+    let header = oxidraft_model::annotation::DimStyle {
         text_height: positive(h.dimensioning_text_height, d.text_height),
         arrow_size: positive(h.dimensioning_arrow_size, d.arrow_size),
         ext_offset: h.dimension_extension_line_offset.max(0.0),
@@ -1957,7 +2001,10 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
         decimals: h.dimension_unit_tolerance_decimal_places.clamp(0, 8) as usize,
         // Oxidraft's settings say whether it's annotative.
         annotative: false,
-    });
+        ..d
+    };
+    let dim_style = dim_styles.drawing(header);
+    doc.set_dim_style(dim_style);
     doc.set_point_style(drawing.header.point_display_mode, drawing.header.point_display_size);
     doc.set_attdisp(match drawing.header.attribute_visibility {
         AttributeVisibility::None => AttributeDisplay::Off,
@@ -2086,6 +2133,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
             match geometry_from_dxf(&e.specific) {
                 Some(mut geometry) => {
                     style_attributes(&mut geometry, block_style(bi, ei), &e.common.layer);
+                    style_dimension(&mut geometry, e, &dim_styles, dim_style, false);
                     attach_clip(&mut geometry, e, &raw.clips);
                     block_handles.insert(e.common.handle.0, (b.name.clone(), entities.len()));
                     entities.push(BlockEntity {
@@ -2159,9 +2207,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                 wipeouts.mend(&mut g, e.common.handle.0);
                 style_attributes(&mut g, style, &e.common.layer);
                 attach_clip(&mut g, e, &raw.clips);
-                if let Geometry::Dimension { extra, .. } = &mut g {
-                    dim_xdata::read(&e.common.x_data, doc.dim_style(), extra);
-                }
+                style_dimension(&mut g, e, &dim_styles, dim_style, space != MODEL);
                 leader_xdata::read(&e.common.x_data, &mut g);
                 if let Some(table) = table_xdata::read(&e.common.x_data) {
                     g = table;
@@ -2216,9 +2262,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                     wipeouts.mend(&mut g, e.common.handle.0);
                     style_attributes(&mut g, block_style(bi, ei), &e.common.layer);
                     attach_clip(&mut g, e, &raw.clips);
-                    if let Geometry::Dimension { extra, .. } = &mut g {
-                        dim_xdata::read(&e.common.x_data, doc.dim_style(), extra);
-                    }
+                    style_dimension(&mut g, e, &dim_styles, dim_style, true);
                     leader_xdata::read(&e.common.x_data, &mut g);
                     if let Some(table) = table_xdata::read(&e.common.x_data) {
                         g = table;
@@ -2474,6 +2518,7 @@ pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<Ha
         .collect();
     let fixed = fix_tables(&fix_attributes(&attribute_alignment_in_text(&buf), &styles), &layers);
     let fixed = ltype_dxf::write_elements(&fixed, &doc.linetypes());
+    let fixed = dimstyle_dxf::write(&fixed, &doc.dim_style());
     // The dxf crate can only write ByLayer or ByBlock here.
     let celweight = doc.current_props().lineweight.to_dxf().to_string();
     let fixed = set_header_value(&fixed, "$CELWEIGHT", &celweight);
@@ -2761,6 +2806,9 @@ pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(Error::IoError)?;
     let bytes = underlay_dxf::rename_type(&bytes, "PDFDEFINITION", "UNDERLAYDEFINITION");
+    // The dxf crate drops angles between two lines. Under the other kind's
+    // name it reads their points, and their type still tells them apart.
+    let bytes = underlay_dxf::rename_type(&bytes, "AcDb2LineAngularDimension", "AcDb3PointAngularDimension");
     let drawing = Drawing::load(&mut bytes.as_slice())?;
     let raw = Raw {
         attributes: attribute_styles(&bytes),
@@ -2769,6 +2817,7 @@ pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
         clips: clip_dxf::read_clips(&bytes),
         layouts: layout_dxf::read(&bytes),
         linetypes: ltype_dxf::read_elements(&bytes),
+        dim_styles: dimstyle_dxf::Styles::read(&bytes),
     };
     Ok(from_drawing_styled(&drawing, raw))
 }
@@ -3068,10 +3117,123 @@ mod tests {
         }
     }
 
+    /// What a drawing's dimensions say, in the file's order.
+    fn dimension_texts(doc: &Document) -> Vec<String> {
+        let says = |g: &Geometry| {
+            oxidraft_model::annotation::with_dim_style(doc.dim_style(), || g.primitives())?
+                .into_iter()
+                .find_map(|p| if let Geometry::Text { content, .. } = p { Some(content) } else { None })
+        };
+        doc.entities().filter_map(|e| says(&e.geometry)).collect()
+    }
+
+    /// A file with AutoCAD's dimension styles: the drawing's own, a detail
+    /// drawn at 2.5:1, and one of angles; `objects` in its model space.
+    fn styled_file(objects: &str) -> Vec<u8> {
+        let head = "0 SECTION 2 HEADER 9 $ACADVER 1 AC1015 9 $DIMTXT 40 125.0 9 $DIMDEC 70 4 9 $DIMZIN 70 0 \
+             9 $DIMDSEP 70 44 9 $DIMSTYLE 2 STANDARD 0 ENDSEC \
+             0 SECTION 2 TABLES 0 TABLE 2 DIMSTYLE 70 3 \
+             0 DIMSTYLE 105 27 100 AcDbSymbolTableRecord 100 AcDbDimStyleTableRecord 2 STANDARD 70 0 \
+             140 125.0 271 2 78 8 278 44 \
+             0 DIMSTYLE 105 28 100 AcDbSymbolTableRecord 100 AcDbDimStyleTableRecord 2 Detail 70 0 \
+             140 125.0 271 0 78 8 278 44 144 0.4 40 2.0 \
+             0 DIMSTYLE 105 29 100 AcDbSymbolTableRecord 100 AcDbDimStyleTableRecord 2 Sheet 70 0 \
+             140 125.0 271 0 78 8 278 44 144 -0.5 179 1 79 2 \
+             0 ENDTAB 0 ENDSEC 0 SECTION 2 ENTITIES";
+        format!("{head} {objects} 0 ENDSEC 0 EOF").split_whitespace().collect::<Vec<_>>().join("\n").into_bytes()
+    }
+
+    fn length(style: &str, to: f64, more: &str) -> String {
+        format!(
+            "0 DIMENSION 8 0 100 AcDbEntity 100 AcDbDimension 10 {to} 20 500.0 30 0.0 11 50.0 21 500.0 31 0.0 70 32 \
+             3 {style} 100 AcDbAlignedDimension 13 0.0 23 0.0 33 0.0 14 {to} 24 0.0 34 0.0 50 0.0 \
+             100 AcDbRotatedDimension {more}"
+        )
+    }
+
+    #[test]
+    fn dimensions_follow_the_style_they_name() {
+        let override_ = "1001 ACAD 1000 DSTYLE 1002 { 1070 144 1040 10.0 1070 271 1070 1 1002 }";
+        let objects = [
+            length("STANDARD", 1234.5, ""),
+            length("Detail", 3736.25, ""),
+            length("detail", 3736.25, override_),
+            // Below 0 it counts on layouts only.
+            length("Sheet", 100.0, ""),
+            length("Nowhere", 100.0, ""),
+            // An angle between two lines, of 60 degrees.
+            "0 DIMENSION 8 0 100 AcDbEntity 100 AcDbDimension 10 100.0 20 0.0 30 0.0 11 43.3 21 25.0 31 0.0 70 34 \
+             3 Sheet 100 AcDb2LineAngularDimension 13 0.0 23 0.0 33 0.0 14 50.0 24 86.6025403784 34 0.0 \
+             15 0.0 25 0.0 35 0.0 16 43.3 26 25.0 36 0.0"
+                .to_string(),
+        ]
+        .join(" ");
+        let doc = read(&mut styled_file(&objects).as_slice()).unwrap().document;
+        let texts = dimension_texts(&doc);
+        assert_eq!(texts, ["1234,5", "1495", "37362,5", "100", "100,0000", "60°"]);
+        // The scale is the style's.
+        let scales: Vec<_> = doc.entities().filter_map(|e| e.geometry.dim_scale()).collect();
+        assert_eq!(scales, [1.0, 2.0, 2.0, 1.0, 1.0, 1.0]);
+        // Saved, they say the same, and state the length they show.
+        let mut out = Vec::new();
+        write(&doc, &mut out).unwrap();
+        let again = read(&mut out.as_slice()).unwrap().document;
+        assert_eq!(dimension_texts(&again), texts);
+        assert_eq!(again.dim_style(), doc.dim_style());
+        let own = |d: &Document| {
+            d.entities().map(|e| (e.geometry.own_dim_style(), e.geometry.dim_scale())).collect::<Vec<_>>()
+        };
+        assert_eq!(own(&again), own(&doc));
+        let saved = Drawing::load(&mut out.as_slice()).unwrap();
+        let measured: Vec<_> = saved
+            .entities()
+            .filter_map(|e| match &e.specific {
+                EntityType::RotatedDimension(d) => Some(d.dimension_base.actual_measurement),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(measured, [1234.5, 1494.5, 37362.5, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn a_layouts_dimensions_take_a_factor_below_zero() {
+        let on_paper = length("Sheet", 100.0, "").replace("AcDbEntity", "AcDbEntity 67 1");
+        let doc = read(&mut styled_file(&on_paper).as_slice()).unwrap().document;
+        let own: Vec<_> = doc.all_entities().map(|e| e.geometry.own_dim_style().map(|s| s.linear_factor)).collect();
+        assert_eq!(own, [Some(0.5)]);
+    }
+
+    #[test]
+    fn the_standard_style_older_versions_wrote_is_ignored() {
+        let mut doc = Document::new();
+        doc.add(Geometry::Dimension {
+            extra: Default::default(),
+            p1: Point::ORIGIN,
+            p2: Point::new(100.0, 0.0),
+            line: Point::new(0.0, 10.0),
+            rotation: 0.0,
+            aligned: false,
+            text: None,
+            scale: 1.0,
+        });
+        let mut out = Vec::new();
+        write(&doc, &mut out).unwrap();
+        // The style counts, unless it's the filler they left there.
+        let text = String::from_utf8(out).unwrap();
+        let at = text.find("AcDbDimStyleTableRecord\r\n  2\r\nSTANDARD").unwrap();
+        let factor = at + text[at..].find("144\r\n1.0").unwrap() + 5;
+        let changed = format!("{}7{}", &text[..factor], &text[factor + 1..]);
+        assert_eq!(dimension_texts(&read(&mut changed.as_bytes()).unwrap().document), ["700.00"]);
+        let angles = at + changed[at..].find("179\r\n").unwrap() + 5;
+        let old = format!("{}12{}", &changed[..angles], changed[angles..].trim_start().trim_start_matches('0'));
+        assert_eq!(dimension_texts(&read(&mut old.as_bytes()).unwrap().document), ["100.00"]);
+    }
+
     #[test]
     fn roundtrip_ordinate_dimensions_and_arc_ones_as_their_graphics() {
         let mut doc = Document::new();
         let ordinate = Geometry::OrdinateDimension {
+            style: None,
             feature: Point::new(30.0, 20.0),
             leader_end: Point::new(32.0, 40.0),
             x_datum: true,
@@ -3080,6 +3242,7 @@ mod tests {
         };
         doc.add(ordinate.clone());
         doc.add(Geometry::ArcLengthDimension {
+            style: None,
             center: Point::ORIGIN,
             radius: 10.0,
             start_angle: 0.0,
@@ -3310,6 +3473,7 @@ mod tests {
             scale: 1.0,
         };
         let radius = Geometry::RadialDimension {
+            style: None,
             center: Point::new(50.0, 50.0),
             point: Point::new(55.0, 50.0),
             text_at: Point::new(60.0, 50.0),
@@ -3318,6 +3482,7 @@ mod tests {
             scale: 1.0,
         };
         let diameter = Geometry::RadialDimension {
+            style: None,
             center: Point::new(50.0, 50.0),
             point: Point::new(50.0, 55.0),
             text_at: Point::new(50.0, 52.0),
@@ -3326,6 +3491,7 @@ mod tests {
             scale: 1.0,
         };
         let angular = Geometry::AngularDimension {
+            style: None,
             vertex: Point::new(20.0, 0.0),
             p1: Point::new(30.0, 0.0),
             p2: Point::new(20.0, 10.0),

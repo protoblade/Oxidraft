@@ -2251,6 +2251,7 @@ mod tests {
             extra: Default::default(),
         });
         let radial = doc.add(Geometry::RadialDimension {
+            style: None,
             center: Point::new(80.0, 0.0),
             point: Point::new(80.0, 5.0),
             text_at: Point::new(80.0, 9.0),
@@ -2275,6 +2276,101 @@ mod tests {
                 .entities()
                 .any(|e| matches!(e.geometry, Geometry::Dimension { p2, .. } if p2 == Point::new(50.0, 0.0)));
             assert!(moved, "{how}");
+        };
+        check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+        for version in [Version::R2018, Version::R2000] {
+            check(&read(&write(&doc, version).unwrap()).unwrap().imported.document, &format!("{version:?}"));
+        }
+    }
+
+    #[test]
+    fn dimensions_keep_their_own_styles_and_scales() {
+        use oxidraft_model::annotation::{DimStyle, DropZeros};
+        let mut doc = Document::new();
+        let drawing = doc.dim_style();
+        let own = DimStyle {
+            text_height: 125.0,
+            arrow_size: 175.0,
+            decimals: 1,
+            linear_factor: 0.4,
+            rounding: 0.5,
+            zeros: DropZeros { leading: true, trailing: true },
+            angle_decimals: 2,
+            angle_zeros: DropZeros { leading: false, trailing: true },
+            separator: ',',
+            ..drawing
+        };
+        let (scale, style, text) = (2.5, Some(Box::new(own)), None);
+        let extra = Box::new(oxidraft_model::annotation::DimExtra { style: Some(own), ..Default::default() });
+        let p = Point::new;
+        let kinds = [
+            Geometry::Dimension {
+                p1: p(0.0, 0.0),
+                p2: p(40.0, 0.0),
+                line: p(0.0, 10.0),
+                rotation: 0.0,
+                aligned: false,
+                text: Some("<>\\PA".into()),
+                scale,
+                extra,
+            },
+            Geometry::RadialDimension {
+                center: p(80.0, 0.0),
+                point: p(80.0, 5.0),
+                text_at: p(80.0, 9.0),
+                diameter: true,
+                text: text.clone(),
+                scale,
+                style: style.clone(),
+            },
+            Geometry::AngularDimension {
+                vertex: p(0.0, 50.0),
+                p1: p(10.0, 50.0),
+                p2: p(0.0, 60.0),
+                arc: p(5.0, 55.0),
+                text: text.clone(),
+                scale,
+                style: style.clone(),
+            },
+            Geometry::OrdinateDimension {
+                feature: p(100.0, 100.0),
+                leader_end: p(100.0, 120.0),
+                x_datum: true,
+                text,
+                scale,
+                style,
+            },
+        ];
+        for g in &kinds {
+            doc.add(g.clone());
+        }
+        // And in a block, as drawings split into parts have them.
+        doc.define_block(oxidraft_model::Block {
+            name: "PART".into(),
+            base: Point::ORIGIN,
+            entities: kinds
+                .iter()
+                .map(|g| oxidraft_model::BlockEntity::new("0", oxidraft_model::Color::ByLayer, g.clone()))
+                .collect(),
+        });
+        let check = |back: &Document, how: &str| {
+            assert_eq!(back.dim_style(), drawing, "{how}");
+            let block = back.block("PART").unwrap().entities.iter().map(|e| &e.geometry);
+            let all: Vec<_> = back.entities().map(|e| &e.geometry).chain(block).collect();
+            assert_eq!(all.len(), 8, "{how}");
+            for (got, want) in all.iter().zip(kinds.iter().chain(&kinds)) {
+                assert_eq!(
+                    (got.name(), got.own_dim_style(), got.dim_scale()),
+                    (want.name(), Some(own), Some(scale)),
+                    "{how}"
+                );
+                assert_eq!(got.primitives().map(|p| p.len()), want.primitives().map(|p| p.len()), "{how}");
+            }
+            assert!(
+                matches!(all[0], Geometry::Dimension { text: Some(t), .. } if t == "<>\\PA"),
+                "{how}: {:?}",
+                all[0]
+            );
         };
         check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
         for version in [Version::R2018, Version::R2000] {

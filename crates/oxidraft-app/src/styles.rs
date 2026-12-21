@@ -104,6 +104,7 @@ impl OxidraftApp {
                     number(ui, "Extend beyond dim lines:", &mut style.ext_beyond);
                     number(ui, "Offset from dim line:", &mut style.gap);
                     number(ui, "Overall scale (DIMSCALE):", &mut scale);
+                    number(ui, "Measurement scale factor (DIMLFAC):", &mut style.linear_factor);
                     ui.label("Precision (decimals):");
                     let r = ui.add(egui::DragValue::new(&mut style.decimals).range(0..=8));
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Precision"));
@@ -111,9 +112,12 @@ impl OxidraftApp {
                     ui.end_row();
                     fields.push(precision);
                 });
+                ui.checkbox(&mut style.zeros.leading, "Leave out leading zeros");
+                ui.checkbox(&mut style.zeros.trailing, "Leave out trailing zeros");
                 ui.checkbox(&mut style.annotative, "Annotative")
                     .on_hover_text("New dimensions are sized for the annotation scale");
-                ui.colored_label(theme::text_dim(), "Existing dimensions take the new style; new ones the scale too.");
+                ui.colored_label(theme::text_dim(), "Existing dimensions take the new style; new ones the scale too.")
+                    .on_hover_text("Dimensions with a style or overrides of their own keep them until DIMUPDATE");
                 let row = vec2(ui.available_width(), 24.0);
                 ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                     cancel = ui.button("Cancel").clicked();
@@ -123,6 +127,9 @@ impl OxidraftApp {
         self.text_fields.extend(fields);
         if ok {
             style.text_height = style.text_height.max(1e-6);
+            if style.linear_factor <= 0.0 {
+                style.linear_factor = 1.0;
+            }
             self.doc.begin("DIMSTYLE");
             self.doc.set_dim_style(style);
             self.doc.commit();

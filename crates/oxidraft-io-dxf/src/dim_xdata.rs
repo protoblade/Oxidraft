@@ -1,5 +1,6 @@
-//! What Oxidraft adds to a linear dimension, in its XDATA: a style
-//! override as AutoCAD keeps DIMOVERRIDE's (ACAD DSTYLE), a jog as AutoCAD
+//! What Oxidraft adds to a dimension, in its XDATA: its own style as
+//! overrides, as AutoCAD keeps DIMOVERRIDE's (ACAD DSTYLE), and to a linear
+//! one a jog as AutoCAD
 //! keeps DIMJOGLINE's (ACAD_DSTYLE_DIMJAG_POSITION: 387, 3, 389 and the
 //! jog's point, as Autodesk's developer guide gives it), and its breaks,
 //! jog and inspection data (OXIDRAFT_DIM). AutoCAD's inspection data
@@ -8,7 +9,9 @@
 use dxf::{XData, XDataItem};
 use oxidraft_geom::Point;
 use oxidraft_model::Geometry;
-use oxidraft_model::annotation::{DimExtra, DimStyle, Inspection, InspectionShape};
+use oxidraft_model::annotation::{DimExtra, Inspection, InspectionShape};
+
+use crate::dimstyle_dxf;
 
 pub(crate) const APP: &str = "OXIDRAFT_DIM";
 
@@ -21,37 +24,30 @@ pub(crate) const JAG_APP: &str = "ACAD_DSTYLE_DIMJAG_POSITION";
 /// with the rate), 395 the label, 396 the rate.
 pub(crate) const INSPECT_APP: &str = "ACAD_DSTYLE_DIMINSPECT";
 
-/// The dimension variables an override sets, by their DXF group codes.
-const DIMTXT: i16 = 140;
-const DIMASZ: i16 = 41;
-const DIMEXO: i16 = 42;
-const DIMEXE: i16 = 44;
-const DIMGAP: i16 = 147;
-const DIMDEC: i16 = 271;
+/// The scale's code in an override.
+const DIMSCALE: i16 = 40;
 
 fn point(p: Point) -> XDataItem {
     XDataItem::WorldSpacePosition(dxf::Point::new(p.x, p.y, 0.0))
 }
 
-/// `g`'s extras as XDATA, if it's a linear dimension that has any.
+/// `g`'s own style, scale and extras as XDATA, if it's a dimension that
+/// has any.
 pub(crate) fn xdata(g: &Geometry) -> Vec<XData> {
-    let Geometry::Dimension { extra, .. } = g else { return Vec::new() };
     let mut out = Vec::new();
-    if let Some(s) = extra.style {
-        let mut vars = Vec::new();
-        for (code, v) in [
-            (DIMTXT, s.text_height),
-            (DIMASZ, s.arrow_size),
-            (DIMEXO, s.ext_offset),
-            (DIMEXE, s.ext_beyond),
-            (DIMGAP, s.gap),
-        ] {
-            vars.extend([XDataItem::Integer(code), XDataItem::Real(v)]);
-        }
-        vars.extend([XDataItem::Integer(DIMDEC), XDataItem::Integer(s.decimals as i16)]);
+    let mut vars = Vec::new();
+    if let Some(scale) = g.dim_scale().filter(|s| (s - 1.0).abs() > 1e-12) {
+        vars.extend([XDataItem::Integer(DIMSCALE), XDataItem::Real(scale)]);
+    }
+    for (code, v) in g.own_dim_style().iter().flat_map(dimstyle_dxf::values) {
+        let value = if dimstyle_dxf::is_int(code) { XDataItem::Integer(v as i16) } else { XDataItem::Real(v) };
+        vars.extend([XDataItem::Integer(code), value]);
+    }
+    if !vars.is_empty() {
         let items = vec![XDataItem::Str("DSTYLE".into()), XDataItem::ControlGroup(vars)];
         out.push(XData { application_name: "ACAD".into(), items });
     }
+    let Geometry::Dimension { extra, .. } = g else { return out };
     if let Some(j) = extra.jog {
         let items = vec![
             XDataItem::Integer(387),
@@ -87,43 +83,30 @@ pub(crate) fn xdata(g: &Geometry) -> Vec<XData> {
     out
 }
 
-/// A dimension's extras from its XDATA; an override starts from `base`,
-/// the drawing's style.
-pub(crate) fn read(x_data: &[XData], base: DimStyle, extra: &mut DimExtra) {
+/// The variables a dimension overrides, by their codes.
+pub(crate) fn overrides(x_data: &[XData]) -> Vec<(i16, f64)> {
+    let groups = x_data.iter().filter(|x| x.application_name == "ACAD").flat_map(|x| &x.items);
+    let vars = groups.filter_map(|i| match i {
+        XDataItem::ControlGroup(v) => Some(v),
+        _ => None,
+    });
+    vars.flat_map(|v| v.chunks(2))
+        .filter_map(|pair| {
+            let [XDataItem::Integer(code), value] = pair else { return None };
+            match value {
+                XDataItem::Real(v) | XDataItem::Distance(v) | XDataItem::ScaleFactor(v) => Some((*code, *v)),
+                XDataItem::Integer(v) => Some((*code, f64::from(*v))),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A linear dimension's extras from its XDATA.
+pub(crate) fn read(x_data: &[XData], extra: &mut DimExtra) {
     let mut acad_inspection = None;
     for x in x_data {
         match x.application_name.as_str() {
-            "ACAD" => {
-                let Some(vars) = x.items.iter().find_map(|i| match i {
-                    XDataItem::ControlGroup(v) => Some(v),
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                let mut style = base;
-                let mut any = false;
-                for pair in vars.chunks(2) {
-                    let [XDataItem::Integer(code), value] = pair else { continue };
-                    let v = match value {
-                        XDataItem::Real(v) | XDataItem::Distance(v) | XDataItem::ScaleFactor(v) => *v,
-                        XDataItem::Integer(v) => f64::from(*v),
-                        _ => continue,
-                    };
-                    match *code {
-                        DIMTXT => style.text_height = v,
-                        DIMASZ => style.arrow_size = v,
-                        DIMEXO => style.ext_offset = v,
-                        DIMEXE => style.ext_beyond = v,
-                        DIMGAP => style.gap = v,
-                        DIMDEC => style.decimals = v.max(0.0) as usize,
-                        _ => continue,
-                    }
-                    any = true;
-                }
-                if any {
-                    extra.style = Some(style);
-                }
-            }
             // AutoCAD's jog: its point.
             JAG_APP => {
                 if let Some(p) = x.items.iter().find_map(|i| match i {

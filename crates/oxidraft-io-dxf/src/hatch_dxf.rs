@@ -477,7 +477,7 @@ pub(crate) fn read_hatches(dxf: &[u8]) -> Vec<RawHatch> {
 }
 
 /// A float as DXF text.
-fn num(v: f64) -> String {
+pub(crate) fn num(v: f64) -> String {
     let s = format!("{v}");
     if s.contains(['.', 'e', 'E']) { s } else { format!("{s}.0") }
 }
