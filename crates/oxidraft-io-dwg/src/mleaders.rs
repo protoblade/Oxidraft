@@ -12,15 +12,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use acadrust::entities::{
-    BlockAttribute, LeaderContentType, MultiLeader, ProxyGraphicRecord, ProxyGraphics, ProxyUnicodeText,
-    TextAttachmentPointType,
+    BlockAttribute, LeaderContentType, MultiLeader, MultiLeaderPropertyOverrideFlags, ProxyGraphicRecord,
+    ProxyGraphics, ProxyUnicodeText, TextAttachmentPointType,
 };
 use acadrust::objects::{Dictionary, MultiLeaderStyle, ObjectType};
 use acadrust::types::{Handle, Vector3};
-use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+use acadrust::xdata::{ExtendedData, ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, EntityType};
 use oxidraft_geom::Point;
-use oxidraft_model::annotation::{leader_primitives, with_leader_style};
+use oxidraft_model::annotation::{LeaderArrow, leader_primitives, with_leader_style};
 use oxidraft_model::{Attach, Document, EntityId, Geometry};
 
 const APP: &str = "OXIDRAFT_MLEADER";
@@ -193,16 +193,25 @@ pub(crate) fn finish(cad: &mut CadDocument, doc: &Document, handles: &HashMap<En
     }
     let text_style = cad.text_styles.get("Standard").map(|s| s.handle);
     let style = Some(standard_style(cad, text_style));
-    let ls = doc.leader_style();
-    let arrowhead = crate::styles::arrow_block(cad, ls.arrowhead);
     for e in doc.all_entities() {
-        let Geometry::Leader { points, content, scale, more, blocks } = &e.geometry else { continue };
+        let Geometry::Leader { points, content, scale, more, blocks, arrow } = &e.geometry else { continue };
+        let ls = doc.leader_style().with_arrow(*arrow);
+        let arrowhead = crate::styles::arrow_block(cad, ls.arrowhead);
         let Some(written) = handles.get(&e.id) else { continue };
         let Some((&first, parts)) = written.split_first() else { continue };
         let (first, [.., prev, last]) = (Handle::new(first), points.as_slice()) else { continue };
         let Some(EntityType::Leader(old)) = cad.get_entity(first) else { continue };
         let mut m = MultiLeader::new();
         m.common = old.common.clone();
+        // The LEADER's arrowhead size: it has its own.
+        let mut kept = ExtendedData::new();
+        old.common.extended_data.records().iter().filter(|r| r.application_name != "ACAD").for_each(|r| {
+            kept.add_record(r.clone());
+        });
+        m.common.extended_data = kept;
+        if arrow.is_some() {
+            m.property_override_flags |= MultiLeaderPropertyOverrideFlags::ARROWHEAD;
+        }
         m.style_handle = style;
         m.text_style_handle = text_style;
         m.context.text_style_handle = text_style;
@@ -314,7 +323,6 @@ pub(crate) fn finish(cad: &mut CadDocument, doc: &Document, handles: &HashMap<En
 /// with the multileader as Oxidraft's XDATA: kept, or made from its text,
 /// size, other leader lines and block.
 pub(crate) fn unpack(cad: &mut CadDocument) {
-    let ls = oxidraft_model::annotation::DEFAULT_LEADER_STYLE;
     let found: Vec<Handle> =
         cad.entities().filter(|e| matches!(e, EntityType::MultiLeader(_))).map(|e| e.common().handle).collect();
     for h in found {
@@ -353,7 +361,9 @@ pub(crate) fn unpack(cad: &mut CadDocument) {
         leader.arrow_enabled = true;
         if leader.common.extended_data.get_record(APP).is_none() {
             let text_height = if m.context.text_height > 0.0 { m.context.text_height } else { m.text_height };
-            let scale = if text_height > 0.0 { text_height / ls.text_height } else { 1.0 };
+            // Below zero, its text's height: the scale that makes of the
+            // drawing's style isn't known yet.
+            let scale = if text_height > 0.0 { -text_height } else { 1.0 };
             let mut x = ExtendedDataRecord::new(APP);
             let block = m
                 .block_content_handle
@@ -366,6 +376,9 @@ pub(crate) fn unpack(cad: &mut CadDocument) {
             }));
             x.add_value(XDataValue::Real(scale));
             x.add_value(XDataValue::Integer32(i32::from(block.is_some())));
+            let arrow = m.arrowhead_handle.and_then(|h| cad.block_records.iter().find(|r| r.handle == h));
+            let arrow = arrow.map_or(LeaderArrow::ClosedFilled, |r| LeaderArrow::from_block_name(&r.name));
+            x.add_value(XDataValue::Integer32(arrow.code() as i32));
             for tip in lines.iter().skip(1).filter_map(|l| l.first()) {
                 x.add_value(XDataValue::Real(tip.x));
                 x.add_value(XDataValue::Real(tip.y));
@@ -394,6 +407,7 @@ mod tests {
             scale: 1.0,
             more: Vec::new(),
             blocks: None,
+            arrow: None,
         };
         doc.add(leader);
         // And one with a tag block (a circle around its number).
@@ -404,6 +418,7 @@ mod tests {
             scale: 1.0,
             more: Vec::new(),
             blocks: Some(Box::new(oxidraft_model::annotation::LeaderBlocks::one(tag, "7"))),
+            arrow: None,
         });
         for version in [crate::Version::R2004, crate::Version::R2000] {
             crate::set_native_objects(true);
@@ -450,5 +465,53 @@ mod tests {
                 .read()
                 .unwrap();
         assert!(cad.entities().any(|e| matches!(e, EntityType::Leader(_))));
+    }
+
+    /// Leaders with arrowheads of their own, in model space and in a block,
+    /// in a drawing whose style has another: the same in every version.
+    #[test]
+    fn leaders_keep_their_own_arrowheads() {
+        use oxidraft_model::annotation::LeaderArrow;
+        let mut doc = Document::new();
+        let mut style = doc.leader_style();
+        (style.arrowhead, style.arrow_size) = (LeaderArrow::Open, 5.0);
+        doc.set_annotation_styles(style, doc.table_style());
+        let own = [None, Some(LeaderArrow::ClosedFilled), Some(LeaderArrow::Dot), Some(LeaderArrow::None)];
+        let leaders: Vec<Geometry> = own
+            .into_iter()
+            .zip(1..)
+            .map(|(arrow, i)| Geometry::Leader {
+                points: vec![Point::new(0.0, 0.0), Point::new(900.0, 10.0)],
+                content: String::new(),
+                scale: 10.0 * f64::from(i),
+                more: Vec::new(),
+                blocks: None,
+                arrow,
+            })
+            .collect();
+        let in_block = |g: &Geometry| oxidraft_model::BlockEntity {
+            layer: "0".into(),
+            color: oxidraft_model::Color::ByLayer,
+            linetype: "ByLayer".into(),
+            lineweight: oxidraft_model::Lineweight::ByLayer,
+            geometry: g.clone(),
+        };
+        let entities = leaders.iter().map(in_block).collect();
+        doc.define_block(oxidraft_model::Block { name: "VIEW".into(), base: Point::ORIGIN, entities });
+        for g in &leaders {
+            doc.add(g.clone());
+        }
+        let check = |back: &Document, how: &str| {
+            assert_eq!(back.leader_style(), doc.leader_style(), "{how}");
+            let got: Vec<_> = back.entities().map(|e| e.geometry.clone()).collect();
+            assert_eq!(got, leaders, "{how}");
+            let got: Vec<_> = back.block("VIEW").unwrap().entities.iter().map(|e| e.geometry.clone()).collect();
+            assert_eq!(got, leaders, "{how}, in a block");
+        };
+        check(&crate::read_dxf(&crate::write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+        for version in [crate::Version::R2018, crate::Version::R2007, crate::Version::R2004, crate::Version::R2000] {
+            let dwg = crate::write(&doc, version).unwrap();
+            check(&crate::read(&dwg).unwrap().imported.document, &format!("{version:?}"));
+        }
     }
 }

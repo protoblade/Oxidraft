@@ -9,7 +9,7 @@
 use dxf::{XData, XDataItem};
 use oxidraft_geom::Point;
 use oxidraft_model::Geometry;
-use oxidraft_model::annotation::{DimExtra, Inspection, InspectionShape};
+use oxidraft_model::annotation::{DimExtra, Inspection, InspectionShape, leader_style};
 
 use crate::dimstyle_dxf;
 
@@ -26,16 +26,21 @@ pub(crate) const INSPECT_APP: &str = "ACAD_DSTYLE_DIMINSPECT";
 
 /// The scale's code in an override.
 const DIMSCALE: i16 = 40;
+/// The arrowheads' size's.
+const DIMASZ: i16 = 41;
 
 fn point(p: Point) -> XDataItem {
     XDataItem::WorldSpacePosition(dxf::Point::new(p.x, p.y, 0.0))
 }
 
 /// `g`'s own style, scale and extras as XDATA, if it's a dimension that
-/// has any.
+/// has any, or its arrowhead's size if it's a leader.
 pub(crate) fn xdata(g: &Geometry) -> Vec<XData> {
     let mut out = Vec::new();
     let mut vars = Vec::new();
+    if let Geometry::Leader { scale, .. } = g {
+        vars.extend([XDataItem::Integer(DIMASZ), XDataItem::Real(leader_style().arrow_size * scale)]);
+    }
     if let Some(scale) = g.dim_scale().filter(|s| (s - 1.0).abs() > 1e-12) {
         vars.extend([XDataItem::Integer(DIMSCALE), XDataItem::Real(scale)]);
     }
@@ -83,23 +88,37 @@ pub(crate) fn xdata(g: &Geometry) -> Vec<XData> {
     out
 }
 
-/// The variables a dimension overrides, by their codes.
-pub(crate) fn overrides(x_data: &[XData]) -> Vec<(i16, f64)> {
+/// The variables a dimension or leader overrides, by their codes.
+fn overridden(x_data: &[XData]) -> impl Iterator<Item = (i16, &XDataItem)> {
     let groups = x_data.iter().filter(|x| x.application_name == "ACAD").flat_map(|x| &x.items);
     let vars = groups.filter_map(|i| match i {
         XDataItem::ControlGroup(v) => Some(v),
         _ => None,
     });
-    vars.flat_map(|v| v.chunks(2))
-        .filter_map(|pair| {
-            let [XDataItem::Integer(code), value] = pair else { return None };
-            match value {
-                XDataItem::Real(v) | XDataItem::Distance(v) | XDataItem::ScaleFactor(v) => Some((*code, *v)),
-                XDataItem::Integer(v) => Some((*code, f64::from(*v))),
-                _ => None,
-            }
+    vars.flat_map(|v| v.chunks(2)).filter_map(|pair| match pair {
+        [XDataItem::Integer(code), value] => Some((*code, value)),
+        _ => None,
+    })
+}
+
+/// Those that are numbers.
+pub(crate) fn overrides(x_data: &[XData]) -> Vec<(i16, f64)> {
+    overridden(x_data)
+        .filter_map(|(code, value)| match value {
+            XDataItem::Real(v) | XDataItem::Distance(v) | XDataItem::ScaleFactor(v) => Some((code, *v)),
+            XDataItem::Integer(v) => Some((code, f64::from(*v))),
+            _ => None,
         })
         .collect()
+}
+
+/// The arrowhead a leader overrides its style's with, as its block
+/// record's handle.
+pub(crate) fn leader_arrow(x_data: &[XData]) -> Option<u64> {
+    overridden(x_data).find_map(|(code, value)| match value {
+        XDataItem::Handle(h) if code == dimstyle_dxf::DIMLDRBLK => Some(h.0),
+        _ => None,
+    })
 }
 
 /// A linear dimension's extras from its XDATA.

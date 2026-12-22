@@ -135,6 +135,8 @@ fn turn_clockwise_arcs(cad: &mut CadDocument) {
 fn keep_known_xdata(cad: &mut CadDocument) {
     for e in cad.entities_mut() {
         let dimension = matches!(e, acadrust::EntityType::Dimension(_));
+        // What it overrides of its dimension style: its arrowhead.
+        let leader = matches!(e, acadrust::EntityType::Leader(_));
         let data = &mut e.common_mut().extended_data;
         let kept: Vec<_> = data
             .records()
@@ -150,6 +152,7 @@ fn keep_known_xdata(cad: &mut CadDocument) {
                     "OXIDRAFT_DYN",
                 ]
                 .contains(&r.application_name.as_str())
+                    || leader && r.application_name == "ACAD"
                     || dimension
                         && ["ACAD", "OXIDRAFT_DIM", "ACAD_DSTYLE_DIMJAG_POSITION", inspection::APP]
                             .contains(&r.application_name.as_str())
@@ -167,8 +170,12 @@ fn keep_known_xdata(cad: &mut CadDocument) {
 /// the DXF reader knows, fields and associations brought back after.
 fn imported_from(cad: &mut CadDocument) -> Result<Imported, Error> {
     mleaders::unpack(cad);
-    let dxf = DxfWriter::new(cad).with_version(DxfVersion::AC1032).write_to_vec().map_err(|e| e.to_string())?;
+    let writer = DxfWriter::new(cad).with_version(DxfVersion::AC1032);
+    // Of AutoCAD Architecture's objects, those with nothing to show them by.
+    let left_out = writer.omitted_architecture_records().iter().filter(|r| cad.get_entity(r.handle).is_some()).count();
+    let dxf = writer.write_to_vec().map_err(|e| e.to_string())?;
     let mut imported = oxidraft_io_dxf::read(&mut dxf.as_slice()).map_err(|e| e.to_string())?;
+    imported.skipped += left_out;
     fields::restore(cad, &mut imported);
     dimassoc::restore(cad, &mut imported);
     annotative_styles(cad, &mut imported.document);
@@ -1610,6 +1617,11 @@ mod tests {
         );
         m.context.text_height = 5.0;
         m.context.leader_roots[0].create_line(vec![Vector3::new(20.0, 0.0, 0.0), Vector3::new(10.0, 10.0, 0.0)]);
+        // With an arrowhead of its own, in a style of 4-high text.
+        m.arrowhead_handle = styles::arrow_block(&mut cad, oxidraft_model::annotation::LeaderArrow::Dot);
+        let style = mleaders::standard_style(&mut cad, None);
+        let Some(acadrust::objects::ObjectType::MultiLeaderStyle(s)) = cad.objects.get_mut(&style) else { panic!() };
+        s.text_height = 4.0;
         cad.add_entity(acadrust::EntityType::MultiLeader(Box::new(m))).unwrap();
         let dxf = DxfWriter::new(&cad).with_version(DxfVersion::AC1024).write_to_vec().unwrap();
         let mut dwg = Cursor::new(Vec::new());
@@ -1619,11 +1631,13 @@ mod tests {
         for (how, doc) in [("DXF", read_dxf(&dxf).unwrap().document), ("DWG", read(&dwg).unwrap().imported.document)] {
             let leaders: Vec<&Geometry> = doc.entities().map(|e| &e.geometry).collect();
             assert_eq!(leaders.len(), 1, "{how}: {leaders:?}");
-            let Geometry::Leader { points, content, scale, more, .. } = leaders[0] else { panic!("{how}") };
+            let Geometry::Leader { points, content, scale, more, arrow, .. } = leaders[0] else { panic!("{how}") };
             assert_eq!(content, "SEE DETAIL", "{how}");
+            assert_eq!(*arrow, Some(oxidraft_model::annotation::LeaderArrow::Dot), "{how}");
             assert_eq!(points, &[Point::new(0.0, 0.0), Point::new(10.0, 10.0)], "{how}");
             assert_eq!(more, &[Point::new(20.0, 0.0)], "{how}: the second leader line");
-            let height = oxidraft_model::annotation::DEFAULT_LEADER_STYLE.text_height * scale;
+            assert_eq!(doc.leader_style().text_height, 4.0, "{how}");
+            let height = doc.leader_style().text_height * scale;
             assert!((height - 5.0).abs() < 1e-9, "{how}: {height}");
         }
     }
@@ -2011,6 +2025,7 @@ mod tests {
             scale: 2.0,
             more: vec![Point::new(20.0, 0.0)],
             blocks: Some(Box::new(LeaderBlocks { items, per_row: 2 })),
+            arrow: None,
         };
         let note = Geometry::Leader {
             points: vec![Point::new(0.0, 50.0), Point::new(-10.0, 60.0)],
@@ -2018,6 +2033,7 @@ mod tests {
             scale: 1.0,
             more: Vec::new(),
             blocks: None,
+            arrow: None,
         };
         doc.add(tags.clone());
         doc.add(note.clone());

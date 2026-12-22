@@ -570,6 +570,7 @@ impl Command for MLeader {
                         content: String::new(),
                         scale: self.scale,
                         blocks: None,
+                        arrow: None,
                     });
                     return Ok(Step::Done);
                 }
@@ -601,6 +602,7 @@ impl Command for MLeader {
                     content,
                     scale: self.scale,
                     blocks,
+                    arrow: None,
                 });
                 return Ok(Step::Done);
             }
@@ -619,6 +621,7 @@ impl Command for MLeader {
                     content: String::new(),
                     scale: self.scale,
                     blocks: None,
+                    arrow: None,
                 }]
             }
             _ => Vec::new(),

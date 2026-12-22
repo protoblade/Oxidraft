@@ -79,12 +79,7 @@ pub(crate) fn read(doc: &mut Document, raw: &RawLayouts) {
         if let Some(v) = num(43).filter(|v| *v >= 0.0) {
             l.landing = v * scale;
         }
-        l.arrowhead = match block(p, 341).as_deref() {
-            Some("_OPEN" | "_OPEN30" | "_OPEN90") => LeaderArrow::Open,
-            Some("_DOT" | "_DOTSMALL" | "_DOTBLANK" | "_SMALL") => LeaderArrow::Dot,
-            Some("_NONE") => LeaderArrow::None,
-            _ => LeaderArrow::ClosedFilled,
-        };
+        l.arrowhead = block(p, 341).map_or(LeaderArrow::ClosedFilled, |b| LeaderArrow::from_block_name(&b));
         l.block = match num(170) {
             Some(1.0) => {
                 block(p, 343).and_then(|n| TagShape::ALL.into_iter().find(|t| t.block_name().eq_ignore_ascii_case(&n)))

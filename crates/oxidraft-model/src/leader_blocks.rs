@@ -72,6 +72,7 @@ mod tests {
             scale: 1.0,
             more: Vec::new(),
             blocks: Some(Box::new(blocks.clone())),
+            arrow: None,
         };
         let inserts = d.leader_inserts(&leader(&blocks));
         let Geometry::Insert { placement, attributes, .. } = &inserts[0] else { panic!() };

@@ -6,7 +6,7 @@ use oxidraft_geom::{Point, curve::ArcSeg};
 use oxidraft_model::assoc_array::{ArrayLayout, MAX_ITEMS};
 use oxidraft_model::{
     Color, CurrentProps, Entity, EntityId, Geometry, HatchPattern, Lineweight, Transparency,
-    annotation::{angular_measurement, format_angle, format_measurement, measurement, radial_value},
+    annotation::{LeaderArrow, angular_measurement, format_angle, format_measurement, measurement, radial_value},
     hatch, linetype,
 };
 
@@ -37,6 +37,13 @@ enum Value {
 }
 
 const YES_NO: &[&str] = &["Yes", "No"];
+
+/// A leader's arrowhead: its style's, or one of its own ([`LeaderArrow`]).
+const LEADER_ARROWS: &[&str] = &["By style", "Closed filled", "Open", "Dot", "None"];
+
+fn leader_arrow_value(own: Option<LeaderArrow>) -> Value {
+    Value::Choice(LEADER_ARROWS, own.map_or(LEADER_ARROWS[0], LeaderArrow::name).into())
+}
 
 /// Viewport scales as AutoCAD lists them (paper : model), metric and
 /// imperial-friendly.
@@ -662,9 +669,10 @@ impl OxidraftApp {
                 ("Text override", Value::Edit(text.clone().unwrap_or_default())),
                 ("Dim scale", Value::Number(*scale)),
             ],
-            Geometry::Leader { blocks: Some(b), scale, .. } => {
+            Geometry::Leader { blocks: Some(b), scale, arrow, .. } => {
                 let mut rows = vec![
                     ("Source block", Value::Text(b.items.first().map(|i| i.name.clone()).unwrap_or_default())),
+                    ("Arrowhead", leader_arrow_value(*arrow)),
                     ("Scale", Value::Number(*scale)),
                 ];
                 match b.items.as_slice() {
@@ -673,9 +681,11 @@ impl OxidraftApp {
                 }
                 rows
             }
-            Geometry::Leader { content, scale, .. } => {
-                vec![("Contents", Value::Edit(content.clone())), ("Scale", Value::Number(*scale))]
-            }
+            Geometry::Leader { content, scale, arrow, .. } => vec![
+                ("Contents", Value::Edit(content.clone())),
+                ("Arrowhead", leader_arrow_value(*arrow)),
+                ("Scale", Value::Number(*scale)),
+            ],
             Geometry::Hatch { loops, pattern, scale, angle, .. } => {
                 let polys = hatch::polygons(loops);
                 let areas: Vec<f64> = polys.iter().map(|p| hatch::signed_area(p).abs()).collect();
@@ -1036,6 +1046,9 @@ fn with_text_property(g: &Geometry, label: &str, s: &str) -> Option<Geometry> {
     }
     match (&mut g, label) {
         (Geometry::Text { content, .. } | Geometry::Leader { content, .. }, "Contents") => *content = s.to_string(),
+        (Geometry::Leader { arrow, .. }, "Arrowhead") => {
+            *arrow = LeaderArrow::ALL.into_iter().find(|a| a.name() == s);
+        }
         (Geometry::Leader { blocks: Some(b), .. }, "Tag value") if b.items.len() == 1 => {
             b.items[0].value = s.to_string();
         }
@@ -1170,6 +1183,17 @@ mod tests {
             scale: 1.0,
         };
         assert!(matches!(with_text_property(&dim, "Text override", ""), Some(Geometry::Dimension { text: None, .. })));
+        let leader = Geometry::Leader {
+            points: vec![Point::ORIGIN, Point::new(5.0, 5.0)],
+            content: String::new(),
+            scale: 1.0,
+            more: Vec::new(),
+            blocks: None,
+            arrow: None,
+        };
+        let dot = with_text_property(&leader, "Arrowhead", "Dot").unwrap();
+        assert!(matches!(dot, Geometry::Leader { arrow: Some(LeaderArrow::Dot), .. }));
+        assert_eq!(with_text_property(&dot, "Arrowhead", LEADER_ARROWS[0]), Some(leader));
     }
 
     #[test]

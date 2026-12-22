@@ -409,6 +409,7 @@ impl ClassicLeader {
                 scale: self.scale,
                 more: Vec::new(),
                 blocks: None,
+                arrow: None,
             });
         }
         Step::Done
@@ -451,7 +452,14 @@ impl Command for ClassicLeader {
             return Vec::new();
         }
         let points: Vec<Point> = self.points.iter().copied().chain([cursor]).collect();
-        vec![Geometry::Leader { points, content: String::new(), scale: self.scale, more: Vec::new(), blocks: None }]
+        vec![Geometry::Leader {
+            points,
+            content: String::new(),
+            scale: self.scale,
+            more: Vec::new(),
+            blocks: None,
+            arrow: None,
+        }]
     }
 
     fn base_point(&self) -> Option<Point> {

@@ -24,6 +24,8 @@ const LEFT_OUT: DimStyle = DimStyle {
 pub(crate) struct Style {
     pub style: DimStyle,
     pub scale: f64,
+    /// Its leaders' arrowhead (DIMLDRBLK), as its block record's handle.
+    pub leader_arrow: Option<u64>,
 }
 
 /// The variables used, by their codes in a DIMSTYLE record and in an
@@ -44,6 +46,7 @@ const VARIABLES: [(i16, &str); 12] = [
 ];
 const DIMSCALE: i16 = 40;
 const DIMADEC: i16 = 179;
+pub(crate) const DIMLDRBLK: i16 = 341;
 
 impl Style {
     /// Sets a variable by its code. `false` if it isn't one used.
@@ -126,12 +129,12 @@ impl Styles {
         let mut lines = text.lines();
         let (mut section, mut variable, mut in_record) = ("", "", false);
         let (mut name, mut record): (Option<&str>, Vec<(i16, f64)>) = (None, Vec::new());
-        let mut current = "";
+        let (mut current, mut leader_arrow) = ("", None);
         while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
             let (Ok(code), value) = (code.trim().parse::<i16>(), value.trim()) else { continue };
             if code == 0 {
                 if let Some(name) = name.take() {
-                    let mut s = Style { style: LEFT_OUT, scale: 1.0 };
+                    let mut s = Style { style: LEFT_OUT, scale: 1.0, leader_arrow };
                     // The dxf crate's filler, which Oxidraft up to 0.11.5
                     // saved: AutoCAD has no more than 8 decimals.
                     let filler = record.iter().any(|(code, v)| *code == DIMADEC && *v > 8.0);
@@ -142,6 +145,7 @@ impl Styles {
                     }
                 }
                 record.clear();
+                leader_arrow = None;
                 in_record = section == "TABLES" && value == "DIMSTYLE";
                 // Nothing past the tables.
                 if value == "ENDSEC" && section == "TABLES" {
@@ -153,6 +157,7 @@ impl Styles {
             } else if in_record {
                 match code {
                     2 => name = Some(value),
+                    DIMLDRBLK => leader_arrow = u64::from_str_radix(value, 16).ok().filter(|h| *h != 0),
                     _ => record.extend(value.parse().ok().map(|v| (code, v))),
                 }
             } else if section == "HEADER" {
@@ -170,7 +175,7 @@ impl Styles {
 
     /// The drawing's style: the header's.
     pub fn drawing(&self, base: DimStyle) -> DimStyle {
-        let mut s = Style { style: base, scale: 1.0 };
+        let mut s = Style { style: base, scale: 1.0, leader_arrow: None };
         s.set_all(&self.header);
         s.style
     }

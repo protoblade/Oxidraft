@@ -333,6 +333,7 @@ mod tests {
             scale: 1.0,
             more: Vec::new(),
             blocks: None,
+            arrow: None,
         }
     }
 

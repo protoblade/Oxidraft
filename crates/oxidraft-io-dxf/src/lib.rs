@@ -15,11 +15,12 @@ use oxidraft_model::annotation::TagShape;
 use oxidraft_model::{
     Attach, Attribute, AttributeDisplay, Block, BlockEntity, Color, Document, Ellipse, EntityId, Geometry,
     HatchPattern, Layer, Linetype, Lineweight, MODEL, Placement, Space, Spline, Vertex, Xref, XrefStatus,
-    annotation::{angle_around, decode_control_codes, two_line_angle},
+    annotation::{LeaderArrow, LeaderStyle, angle_around, decode_control_codes, two_line_angle},
     constant_width, hatch, is_dependent, linetype,
 };
 
 mod acad_styles;
+mod acad_table;
 mod array_xdata;
 mod clip_dxf;
 mod dim_xdata;
@@ -511,11 +512,13 @@ impl Exporter {
             }
             // A LEADER for the arrow and lines, plus its text as MTEXT.
             // Added arrowheads (MLEADEREDIT) as LEADERs of their own.
-            Geometry::Leader { points, more, .. } => {
+            Geometry::Leader { points, more, arrow, .. } => {
+                let kind = oxidraft_model::annotation::leader_style().with_arrow(*arrow).arrowhead;
                 let leader = |vertices: Vec<Point>| {
                     EntityType::Leader(dxf::entities::Leader {
+                        dimension_style_name: "STANDARD".into(),
                         vertices: vertices.iter().map(|p| to_dxf(*p)).collect(),
-                        use_arrowheads: true,
+                        use_arrowheads: kind != LeaderArrow::None,
                         ..Default::default()
                     })
                 };
@@ -1165,6 +1168,19 @@ fn read_settings(doc: &mut Document, raw: &layout_dxf::RawLayouts) {
     read_dynamic_blocks(doc, raw);
     read_embedded(doc, raw);
     read_properties(doc, raw);
+    read_own_settings(doc, raw);
+}
+
+/// The multileader style the drawing will have, which its leaders' scales
+/// are of.
+fn leader_style_of(raw: &layout_dxf::RawLayouts) -> LeaderStyle {
+    let mut doc = Document::new();
+    acad_styles::read(&mut doc, raw);
+    read_own_settings(&mut doc, raw);
+    doc.leader_style()
+}
+
+fn read_own_settings(doc: &mut Document, raw: &layout_dxf::RawLayouts) {
     let Some(handle) = raw.dictionaries.values().flatten().find(|(n, _)| n == SETTINGS_RECORD).map(|(_, h)| *h) else {
         return;
     };
@@ -1293,11 +1309,13 @@ fn build(doc: &Document) -> Built {
     if doc.all_entities().any(|e| e.dynamic.is_some()) {
         apps.push(DYN_APP);
     }
-    if doc.all_entities().any(|e| matches!(e.geometry, Geometry::Leader { .. } | Geometry::Table { .. })) {
+    let in_blocks = || doc.blocks().flat_map(|b| b.entities.iter().map(|e| &e.geometry));
+    if doc.all_entities().any(|e| matches!(e.geometry, Geometry::Leader { .. } | Geometry::Table { .. }))
+        || in_blocks().any(|g| matches!(g, Geometry::Leader { .. }))
+    {
         apps.extend([leader_xdata::APP, leader_xdata::PART_APP, table_xdata::APP]);
     }
-    let in_blocks = doc.blocks().flat_map(|b| b.entities.iter().map(|e| &e.geometry));
-    let dims: Vec<_> = doc.all_entities().map(|e| &e.geometry).chain(in_blocks).flat_map(dim_xdata::xdata).collect();
+    let dims: Vec<_> = doc.all_entities().map(|e| &e.geometry).chain(in_blocks()).flat_map(dim_xdata::xdata).collect();
     for x in &dims {
         if !apps.contains(&x.application_name.as_str()) {
             apps.push(match x.application_name.as_str() {
@@ -1419,10 +1437,10 @@ fn build(doc: &Document) -> Built {
         }
         let mut entities = Vec::new();
         for be in &b.entities {
-            for mut de in ex.entity(&be.geometry, &be.layer, be.color, &be.linetype, be.lineweight) {
-                de.common.x_data.extend(dim_xdata::xdata(&be.geometry));
+            for (mut de, own) in written_in_block(&mut ex, doc, be) {
+                add_own_style(&mut de, &be.geometry);
                 // A reference in a block keeps its attributes too.
-                add_attributes(&mut drawing, &mut de, &be.geometry, &mut block_styles);
+                add_attributes(&mut drawing, &mut de, own.as_ref().unwrap_or(&be.geometry), &mut block_styles);
                 if is_clipped(&de, &be.geometry) {
                     block_clips.push((b.name.clone(), entities.len(), &be.geometry));
                 }
@@ -1439,10 +1457,10 @@ fn build(doc: &Document) -> Built {
     // Where objects in *Paper_SpaceN blocks went: (block, index, object).
     let mut in_blocks: Vec<(String, usize, EntityId)> = Vec::new();
     for e in doc.space_in_draw_order(MODEL) {
-        for (mut de, own) in written(&mut ex, doc, e) {
+        for (mut de, own) in written(&mut ex, doc, &e.geometry, &e.layer, e.color, &e.linetype, e.lineweight) {
             de.common.transparency = e.transparency.to_dxf();
             de.common.x_data.extend(hyperlink_xdata(e));
-            de.common.x_data.extend(dim_xdata::xdata(&e.geometry));
+            add_own_style(&mut de, &e.geometry);
             de.common.x_data.extend(anno_xdata(e));
             de.common.x_data.extend(array_xdata::xdata(e));
             de.common.x_data.extend(dyn_xdata(e));
@@ -1457,11 +1475,11 @@ fn build(doc: &Document) -> Built {
         let name = format!("*Paper_Space{}", i.saturating_sub(1));
         let mut in_block = Vec::new();
         for e in doc.space_in_draw_order(layout.id) {
-            for (mut de, own) in written(&mut ex, doc, e) {
+            for (mut de, own) in written(&mut ex, doc, &e.geometry, &e.layer, e.color, &e.linetype, e.lineweight) {
                 let attributes = own.as_ref().unwrap_or(&e.geometry);
                 de.common.transparency = e.transparency.to_dxf();
                 de.common.x_data.extend(hyperlink_xdata(e));
-                de.common.x_data.extend(dim_xdata::xdata(&e.geometry));
+                add_own_style(&mut de, &e.geometry);
                 de.common.x_data.extend(anno_xdata(e));
                 de.common.x_data.extend(array_xdata::xdata(e));
                 de.common.x_data.extend(dyn_xdata(e));
@@ -1522,14 +1540,22 @@ fn build(doc: &Document) -> Built {
 /// What an object is written as, each part with the reference whose
 /// attributes it carries when that isn't the object itself (a
 /// multileader's blocks).
-fn written(ex: &mut Exporter, doc: &Document, e: &oxidraft_model::Entity) -> Vec<(DxfEntity, Option<Geometry>)> {
+fn written(
+    ex: &mut Exporter,
+    doc: &Document,
+    geometry: &Geometry,
+    layer: &str,
+    color: Color,
+    linetype: &str,
+    lineweight: Lineweight,
+) -> Vec<(DxfEntity, Option<Geometry>)> {
     let mut out: Vec<(DxfEntity, Option<Geometry>)> =
-        ex.entity(&e.geometry, &e.layer, e.color, &e.linetype, e.lineweight).into_iter().map(|de| (de, None)).collect();
-    let Some(leader) = leader_xdata::xdata(&e.geometry).or_else(|| table_xdata::xdata(&e.geometry)) else {
+        ex.entity(geometry, layer, color, linetype, lineweight).into_iter().map(|de| (de, None)).collect();
+    let Some(leader) = leader_xdata::xdata(geometry).or_else(|| table_xdata::xdata(geometry)) else {
         return out;
     };
-    for g in doc.leader_inserts(&e.geometry).into_iter().chain(doc.table_inserts(&e.geometry)) {
-        for de in ex.entity(&g, &e.layer, e.color, &e.linetype, e.lineweight) {
+    for g in doc.leader_inserts(geometry).into_iter().chain(doc.table_inserts(geometry)) {
+        for de in ex.entity(&g, layer, color, linetype, lineweight) {
             out.push((de, Some(g.clone())));
         }
     }
@@ -1537,6 +1563,24 @@ fn written(ex: &mut Exporter, doc: &Document, e: &oxidraft_model::Entity) -> Vec
         de.common.x_data.push(if i == 0 { leader.clone() } else { leader_xdata::part() });
     }
     out
+}
+
+/// What an object in a block is written as: a multileader whole, as
+/// [`written`] has it.
+fn written_in_block(ex: &mut Exporter, doc: &Document, be: &BlockEntity) -> Vec<(DxfEntity, Option<Geometry>)> {
+    if matches!(be.geometry, Geometry::Leader { .. }) {
+        return written(ex, doc, &be.geometry, &be.layer, be.color, &be.linetype, be.lineweight);
+    }
+    let entities = ex.entity(&be.geometry, &be.layer, be.color, &be.linetype, be.lineweight);
+    entities.into_iter().map(|de| (de, None)).collect()
+}
+
+/// Adds what `g` has of its own to what it's written as: a dimension's
+/// style and extras, a leader's arrowhead size (not to the leader's text).
+fn add_own_style(de: &mut DxfEntity, g: &Geometry) {
+    if !matches!(g, Geometry::Leader { .. }) || matches!(de.specific, EntityType::Leader(_)) {
+        de.common.x_data.extend(dim_xdata::xdata(g));
+    }
 }
 
 fn is_clipped(de: &DxfEntity, g: &Geometry) -> bool {
@@ -1846,6 +1890,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
             points: l.vertices.iter().map(from_dxf).collect(),
             content: String::new(),
             scale: 1.0,
+            arrow: (!l.use_arrowheads).then_some(LeaderArrow::None),
         },
         // Non-uniform scales are approximated by the Y scale.
         EntityType::Insert(i) => Geometry::Insert {
@@ -1885,7 +1930,7 @@ fn style_dimension(
         EntityType::OrdinateDimension(d) => &d.dimension_base,
         _ => return,
     };
-    let plain = dimstyle_dxf::Style { style: drawing, scale: 1.0 };
+    let plain = dimstyle_dxf::Style { style: drawing, scale: 1.0, leader_arrow: None };
     let mut own = styles.named(&base.dimension_style_name).unwrap_or(plain);
     own.set_all(&dim_xdata::overrides(&e.common.x_data));
     // A negative factor counts in paper space only.
@@ -1897,6 +1942,42 @@ fn style_dimension(
     g.set_own_dim_style((own.style != drawing).then_some(own.style));
     if let Geometry::Dimension { extra, .. } = g {
         dim_xdata::read(&e.common.x_data, extra);
+    }
+}
+
+/// A leader's arrowhead and scale: AutoCAD's (a LEADER's from its
+/// dimension style, with what it overrides), or as a multileader's XDATA
+/// has them.
+fn style_leader(
+    g: &mut Geometry,
+    e: &DxfEntity,
+    styles: &dimstyle_dxf::Styles,
+    drawing: oxidraft_model::annotation::DimStyle,
+    leaders: LeaderStyle,
+    blocks: &HashMap<u64, String>,
+) {
+    if let (Geometry::Leader { scale, arrow, .. }, EntityType::Leader(l)) = (&mut *g, &e.specific)
+        && !l.dimension_style_name.is_empty()
+    {
+        let plain = dimstyle_dxf::Style { style: drawing, scale: 1.0, leader_arrow: None };
+        let mut own = styles.named(&l.dimension_style_name).unwrap_or(plain);
+        own.set_all(&dim_xdata::overrides(&e.common.x_data));
+        let size = own.style.arrow_size * own.scale;
+        if size > 0.0 && leaders.arrow_size > 0.0 {
+            *scale = size / leaders.arrow_size;
+        }
+        if arrow.is_none() {
+            let block = dim_xdata::leader_arrow(&e.common.x_data).or(own.leader_arrow).and_then(|h| blocks.get(&h));
+            *arrow = Some(if size > 0.0 {
+                block.map_or(LeaderArrow::ClosedFilled, |b| LeaderArrow::from_block_name(b))
+            } else {
+                LeaderArrow::None
+            });
+        }
+    }
+    leader_xdata::read(&e.common.x_data, g, &leaders);
+    if let Geometry::Leader { arrow, .. } = g {
+        *arrow = arrow.filter(|a| *a != leaders.arrowhead);
     }
 }
 
@@ -1927,6 +2008,8 @@ struct Raw {
     /// Complex linetypes' shapes and texts, by linetype name in capitals.
     linetypes: HashMap<String, Vec<oxidraft_model::Embedded>>,
     dim_styles: dimstyle_dxf::Styles,
+    /// How many objects the dxf crate passed over.
+    left_out: usize,
 }
 
 /// WIPEOUT boundaries as the file has them, to put right what the dxf
@@ -2089,7 +2172,8 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
     let space_of_record = |name: &str| layout_spaces.get(&name.to_ascii_uppercase()).copied();
     let active = space_of_record("*PAPER_SPACE").or(first_layout);
     let space_of_owner = |owner: u64| records.get(&owner).and_then(|n| layout_spaces.get(n)).copied();
-    let mut skipped = 0;
+    let leader_style = leader_style_of(&raw.layouts);
+    let mut skipped = raw.left_out;
     // "*Model_Space" and "*Paper_Space" hold the drawing itself; other "*"
     // blocks (exploded hatches, dimension graphics) are kept so references
     // to them still draw.
@@ -2128,13 +2212,14 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
         }
         let mut entities = Vec::new();
         for (ei, e) in b.entities.iter().enumerate() {
-            if is_template(&e.specific) {
+            if is_template(&e.specific) || leader_xdata::is_part(&e.common.x_data) {
                 continue;
             }
             match geometry_from_dxf(&e.specific) {
                 Some(mut geometry) => {
                     style_attributes(&mut geometry, block_style(bi, ei), &e.common.layer);
                     style_dimension(&mut geometry, e, &dim_styles, dim_style, false);
+                    style_leader(&mut geometry, e, &dim_styles, dim_style, leader_style, &raw.layouts.records);
                     attach_clip(&mut geometry, e, &raw.clips);
                     block_handles.insert(e.common.handle.0, (b.name.clone(), entities.len()));
                     entities.push(BlockEntity {
@@ -2209,7 +2294,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                 style_attributes(&mut g, style, &e.common.layer);
                 attach_clip(&mut g, e, &raw.clips);
                 style_dimension(&mut g, e, &dim_styles, dim_style, space != MODEL);
-                leader_xdata::read(&e.common.x_data, &mut g);
+                style_leader(&mut g, e, &dim_styles, dim_style, leader_style, &raw.layouts.records);
                 if let Some(table) = table_xdata::read(&e.common.x_data) {
                     g = table;
                 }
@@ -2264,7 +2349,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                     style_attributes(&mut g, block_style(bi, ei), &e.common.layer);
                     attach_clip(&mut g, e, &raw.clips);
                     style_dimension(&mut g, e, &dim_styles, dim_style, true);
-                    leader_xdata::read(&e.common.x_data, &mut g);
+                    style_leader(&mut g, e, &dim_styles, dim_style, leader_style, &raw.layouts.records);
                     if let Some(table) = table_xdata::read(&e.common.x_data) {
                         g = table;
                     }
@@ -2506,7 +2591,8 @@ pub fn write<W: Write>(doc: &Document, writer: &mut W) -> Result<(), Error> {
 /// (some objects are written as several entities).
 pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<HashMap<EntityId, Vec<u64>>, Error> {
     let mut buf = Vec::new();
-    let (drawing, hatches, styles, handles) = build(doc);
+    let (drawing, hatches, styles, handles) =
+        oxidraft_model::annotation::with_leader_style(doc.leader_style(), || build(doc));
     drawing.save(&mut buf)?;
     // Layer flags: 1 frozen, 4 locked; 16 from an xref, 32 that xref found.
     let layers: Vec<(String, i16, i16)> = doc
@@ -2803,18 +2889,60 @@ fn fix_attributes(dxf: &[u8], styles: &[(String, Color)]) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// How many of the file's objects didn't make it into `drawing` or
+/// `hatches`: the dxf crate passes over types it doesn't know without a
+/// word. Not viewports, which come with their layouts, nor what's in
+/// dimensions' blocks, which are drawn again.
+fn left_out(dxf: &[u8], drawing: &Drawing, hatches: &[hatch_dxf::RawHatch]) -> usize {
+    if dxf.starts_with(b"AutoCAD Binary DXF") {
+        return 0;
+    }
+    let of_dimension = |block: &str| block.len() > 1 && block[..2].eq_ignore_ascii_case("*D");
+    let mut lines = dxf.split(|b| *b == b'\n').map(|l| l.trim_ascii());
+    let (mut in_file, mut section, mut block): (usize, &[u8], String) = (0, b"", String::new());
+    let mut record: &[u8] = b"";
+    while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
+        match (code, record) {
+            (b"0", _) => {
+                record = value;
+                let part: &[&[u8]] = &[b"BLOCK", b"ATTRIB", b"VERTEX", b"SEQEND", b"VIEWPORT"];
+                match value {
+                    b"ENDSEC" => section = b"",
+                    b"ENDBLK" => block.clear(),
+                    _ if part.contains(&value) || of_dimension(&block) => {}
+                    _ if section == b"ENTITIES" || section == b"BLOCKS" => in_file += 1,
+                    _ => {}
+                }
+            }
+            (b"2", b"SECTION") => section = value,
+            (b"2", b"BLOCK") => block = String::from_utf8_lossy(value).into_owned(),
+            _ => {}
+        }
+    }
+    let object = |e: &&DxfEntity| {
+        !matches!(e.specific, EntityType::Attribute(_) | EntityType::Vertex(_) | EntityType::Seqend(_))
+    };
+    let in_blocks = drawing.blocks().filter(|b| !of_dimension(&b.name)).flat_map(|b| &b.entities);
+    let read = drawing.entities().filter(object).count() + in_blocks.filter(object).count();
+    let hatches = hatches.iter().filter(|h| !h.block.as_deref().is_some_and(of_dimension)).count();
+    in_file.saturating_sub(read + hatches)
+}
+
 pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(Error::IoError)?;
+    let bytes = acad_table::as_references(&bytes);
     let bytes = underlay_dxf::rename_type(&bytes, "PDFDEFINITION", "UNDERLAYDEFINITION");
     // The dxf crate drops angles between two lines. Under the other kind's
     // name it reads their points, and their type still tells them apart.
     let bytes = underlay_dxf::rename_type(&bytes, "AcDb2LineAngularDimension", "AcDb3PointAngularDimension");
     let drawing = Drawing::load(&mut &*escapes::keep_backslashes(&bytes))?;
+    let hatches = hatch_dxf::read_hatches(&bytes);
     let raw = Raw {
         attributes: attribute_styles(&bytes),
         layer_flags: layer_flags(&bytes),
-        hatches: hatch_dxf::read_hatches(&bytes),
+        left_out: left_out(&bytes, &drawing, &hatches),
+        hatches,
         clips: clip_dxf::read_clips(&bytes),
         layouts: layout_dxf::read(&bytes),
         linetypes: ltype_dxf::read_elements(&bytes),
@@ -3146,6 +3274,129 @@ mod tests {
     }
 
     /// What a drawing's dimensions say, in the file's order.
+    /// A file of `blocks` and `objects`, given as codes and values.
+    fn file_of(blocks: &str, objects: &str) -> Vec<u8> {
+        let head = "0 SECTION 2 HEADER 9 $ACADVER 1 AC1015 0 ENDSEC 0 SECTION 2 TABLES \
+             0 TABLE 2 DIMSTYLE 70 1 0 DIMSTYLE 105 27 100 AcDbSymbolTableRecord 100 AcDbDimStyleTableRecord \
+             2 Detail 70 0 41 35.0 40 5.0 341 A1 0 ENDTAB \
+             0 TABLE 2 BLOCK_RECORD 70 3 0 BLOCK_RECORD 5 A1 100 AcDbSymbolTableRecord 100 AcDbBlockTableRecord \
+             2 _FILLED 0 BLOCK_RECORD 5 A2 100 AcDbSymbolTableRecord 100 AcDbBlockTableRecord 2 _None \
+             0 BLOCK_RECORD 5 A3 100 AcDbSymbolTableRecord 100 AcDbBlockTableRecord 2 _DotSmall 0 ENDTAB 0 ENDSEC";
+        format!("{head} 0 SECTION 2 BLOCKS {blocks} 0 ENDSEC 0 SECTION 2 ENTITIES {objects} 0 ENDSEC 0 EOF")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    }
+
+    fn saved_and_read(doc: &Document) -> Document {
+        let mut out = Vec::new();
+        write(doc, &mut out).unwrap();
+        read(&mut out.as_slice()).unwrap().document
+    }
+
+    #[test]
+    fn autocads_tables_show_as_drawn_and_whats_left_out_is_counted() {
+        let block = "0 BLOCK 5 B1 8 0 2 *T7 70 1 10 0.0 20 0.0 30 0.0 3 *T7 \
+             0 LINE 5 B2 8 0 10 0.0 20 0.0 30 0.0 11 20.0 21 0.0 31 0.0 \
+             0 HATCH 5 B3 8 0 0 GEOMAPIMAGE 5 B4 8 0 0 ENDBLK 5 B5 8 0 \
+             0 BLOCK 5 C1 8 0 2 *D1 70 1 10 0.0 20 0.0 30 0.0 3 *D1 0 UNKNOWN 8 0 0 ENDBLK 5 C2 8 0";
+        let table = |name: &str| {
+            format!(
+                "0 ACAD_TABLE 5 D1 100 AcDbEntity 8 NOTES 100 AcDbBlockReference 2 {name} 10 5.0 20 6.0 30 0.0 \
+                 100 AcDbTable 280 0 11 0.0 21 1.0 31 0.0 91 1 92 1 141 8.0 142 20.0 41 3.0 1 Hello"
+            )
+        };
+        let objects = [
+            table("*T7"),
+            // Its block isn't there.
+            table("*T8"),
+            "0 MULTILEADER 5 D2 8 0 0 VIEWPORT 5 D3 8 0 67 1 69 1 0 POLYLINE 5 D4 8 0 66 1 \
+             0 VERTEX 5 D5 8 0 10 0.0 20 0.0 0 VERTEX 5 D6 8 0 10 1.0 20 0.0 0 SEQEND 5 D7 8 0"
+                .to_string(),
+        ];
+        let imported = read(&mut file_of(block, &objects.join(" ")).as_slice()).unwrap();
+        // The hatch without an outline and the map image in the block, the
+        // table without one and the multileader.
+        assert_eq!(imported.skipped, 4);
+        let doc = imported.document;
+        let check = |doc: &Document, how: &str| {
+            let tables: Vec<_> = doc.entities().filter(|e| e.layer == "NOTES").collect();
+            let [table] = tables.as_slice() else { panic!("{how}: {tables:?}") };
+            let Geometry::Insert { block, placement, .. } = &table.geometry else { panic!("{how}: {table:?}") };
+            assert_eq!((block.as_str(), placement.position), ("*T7", Point::new(5.0, 6.0)), "{how}");
+            // Its rows run up the drawing.
+            let drawn = doc.expanded(table);
+            let [Geometry::Line { start, end }] = drawn.as_slice() else { panic!("{how}: {drawn:?}") };
+            assert!(start.approx_eq(Point::new(5.0, 6.0)) && end.approx_eq(Point::new(5.0, 26.0)), "{how}: {drawn:?}");
+        };
+        check(&doc, "opened");
+        check(&saved_and_read(&doc), "saved");
+    }
+
+    #[test]
+    fn leaders_have_their_dimension_styles_arrowheads() {
+        let leader = |style: &str, on: u8, more: &str| {
+            format!(
+                "0 LEADER 8 0 100 AcDbEntity 100 AcDbLeader 3 {style} 71 {on} 72 0 73 3 74 0 75 0 40 0.0 41 0.0 76 2 \
+                 10 0.0 20 0.0 30 0.0 10 900.0 20 0.0 30 0.0 {more}"
+            )
+        };
+        let override_ = |v: &str| format!("1001 ACAD 1000 DSTYLE 1002 {{ {v} 1002 }}");
+        let all = [
+            leader("Detail", 1, ""),
+            leader("detail", 1, &override_("1070 77 1070 0 1070 341 1005 A3 1070 41 1040 52.5")),
+            leader("Detail", 1, &override_("1070 341 1005 A2")),
+            leader("Detail", 0, ""),
+        ]
+        .join(" ");
+        let block = format!("0 BLOCK 5 B1 8 0 2 VIEW 70 0 10 0.0 20 0.0 30 0.0 3 VIEW {all} 0 ENDBLK 5 B5 8 0");
+        let doc = read(&mut file_of(&block, &all).as_slice()).unwrap().document;
+        let heads = |doc: &Document| {
+            let of = |g: &Geometry| {
+                let Geometry::Leader { scale, arrow, .. } = g else { panic!("{g:?}") };
+                let style = doc.leader_style().with_arrow(*arrow);
+                (style.arrowhead, (style.arrow_size * scale * 1e6).round() / 1e6)
+            };
+            let in_block: Vec<_> = doc.block("VIEW").unwrap().entities.iter().map(|e| of(&e.geometry)).collect();
+            (doc.entities().map(|e| of(&e.geometry)).collect::<Vec<_>>(), in_block)
+        };
+        use LeaderArrow::{ClosedFilled, Dot, None};
+        let expected = vec![(ClosedFilled, 175.0), (Dot, 262.5), (None, 175.0), (None, 175.0)];
+        assert_eq!(heads(&doc), (expected.clone(), expected.clone()));
+        assert_eq!(heads(&saved_and_read(&doc)), (expected.clone(), expected.clone()), "saved");
+        // Other programs find the size in what the LEADER overrides.
+        let mut out = Vec::new();
+        write(&doc, &mut out).unwrap();
+        let saved = Drawing::load(&mut out.as_slice()).unwrap();
+        let sizes: Vec<_> = saved.entities().map(|e| dim_xdata::overrides(&e.common.x_data)).collect();
+        assert_eq!(sizes, [vec![(41, 175.0)], vec![(41, 262.5)], vec![(41, 175.0)], vec![(41, 175.0)]]);
+    }
+
+    #[test]
+    fn a_multileader_in_a_block_stays_whole() {
+        let mut doc = Document::new();
+        let note = Geometry::Leader {
+            points: vec![Point::ORIGIN, Point::new(10.0, 10.0)],
+            content: "NOTE".into(),
+            scale: 4.0,
+            more: vec![Point::new(20.0, 0.0)],
+            blocks: None,
+            arrow: Some(LeaderArrow::Dot),
+        };
+        let entities = vec![BlockEntity {
+            layer: "0".into(),
+            color: Color::ByLayer,
+            linetype: "ByLayer".into(),
+            lineweight: Lineweight::ByLayer,
+            geometry: note.clone(),
+        }];
+        doc.define_block(Block { name: "VIEW".into(), base: Point::ORIGIN, entities });
+        let again = saved_and_read(&doc);
+        let got: Vec<_> = again.block("VIEW").unwrap().entities.iter().map(|e| e.geometry.clone()).collect();
+        assert_eq!(got, [note]);
+    }
+
     fn dimension_texts(doc: &Document) -> Vec<String> {
         let says = |g: &Geometry| {
             oxidraft_model::annotation::with_dim_style(doc.dim_style(), || g.primitives())?
@@ -3536,6 +3787,7 @@ mod tests {
             points: vec![Point::ORIGIN, Point::new(10.0, 10.0)],
             content: "NOTE".into(),
             scale: 1.0,
+            arrow: None,
         });
         let square: Vec<Vertex> = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]
             .iter()

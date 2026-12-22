@@ -1551,6 +1551,17 @@ impl LeaderArrow {
     pub fn from_code(v: f64) -> Self {
         Self::ALL.get(v.max(0.0) as usize).copied().unwrap_or_default()
     }
+
+    /// The one nearest an AutoCAD arrowhead block ("_Dot", "_None"); those
+    /// of a drawing's own show closed and filled.
+    pub fn from_block_name(name: &str) -> Self {
+        match name.to_ascii_uppercase().as_str() {
+            "_OPEN" | "_OPEN30" | "_OPEN90" => LeaderArrow::Open,
+            "_DOT" | "_DOTSMALL" | "_DOTBLANK" | "_SMALL" => LeaderArrow::Dot,
+            "_NONE" => LeaderArrow::None,
+            _ => LeaderArrow::ClosedFilled,
+        }
+    }
 }
 
 /// How multileaders look (MLEADERSTYLE): the arrowhead and its size, the
@@ -1577,6 +1588,13 @@ pub const DEFAULT_LEADER_STYLE: LeaderStyle = LeaderStyle {
     block: None,
     annotative: false,
 };
+
+impl LeaderStyle {
+    /// The style with a leader's own arrowhead, if it has one.
+    pub fn with_arrow(self, own: Option<LeaderArrow>) -> Self {
+        Self { arrowhead: own.unwrap_or(self.arrowhead), ..self }
+    }
+}
 
 impl Default for LeaderStyle {
     fn default() -> Self {

@@ -181,6 +181,8 @@ pub enum Geometry {
         more: Vec<Point>,
         /// Block content in place of the text (MLEADERSTYLE Content: Block).
         blocks: Option<Box<crate::annotation::LeaderBlocks>>,
+        /// An arrowhead of its own, in place of the style's.
+        arrow: Option<crate::annotation::LeaderArrow>,
     },
     /// A hatch: boundary loops filled even-odd with a pattern.
     Hatch {
@@ -549,10 +551,12 @@ impl Geometry {
             Geometry::AngularDimension { vertex, p1, p2, arc, text, scale, .. } => {
                 Some(annotation::angular_primitives(*vertex, *p1, *p2, *arc, text.as_deref(), *scale))
             }
-            Geometry::Leader { points, content, scale, more, blocks } => {
-                let mut out = annotation::leader_primitives(points, content, *scale, blocks.is_some());
-                out.extend(annotation::more_leaders(points, more, *scale));
-                Some(out)
+            Geometry::Leader { points, content, scale, more, blocks, arrow } => {
+                Some(annotation::with_leader_style(annotation::leader_style().with_arrow(*arrow), || {
+                    let mut out = annotation::leader_primitives(points, content, *scale, blocks.is_some());
+                    out.extend(annotation::more_leaders(points, more, *scale));
+                    out
+                }))
             }
             Geometry::Table { .. } => Some(crate::table::primitives(self)),
             Geometry::Tolerance { position, height, rotation, content } => {
@@ -1109,12 +1113,13 @@ impl Geometry {
                     style: style.clone(),
                 }
             }
-            Geometry::Leader { points, content, scale, more, blocks } => Geometry::Leader {
+            Geometry::Leader { points, content, scale, more, blocks, arrow } => Geometry::Leader {
                 more: more.iter().map(|p| f(*p)).collect(),
                 points: points.iter().map(|p| f(*p)).collect(),
                 content: content.clone(),
                 scale: scale * length_factor,
                 blocks: blocks.clone(),
+                arrow: *arrow,
             },
             Geometry::Hatch { loops, pattern, scale, angle, origin: hatch_origin } => {
                 let origin = loops.first().and_then(|l| l.first()).map_or(Point::ORIGIN, |v| v.point);
@@ -1240,12 +1245,13 @@ impl Geometry {
                 scale: *scale,
                 style: style.clone(),
             },
-            Geometry::Leader { points, content, scale, more, blocks } => Geometry::Leader {
+            Geometry::Leader { points, content, scale, more, blocks, arrow } => Geometry::Leader {
                 more: more.iter().map(|p| shift(*p)).collect(),
                 points: points.iter().map(|p| shift(*p)).collect(),
                 content: content.clone(),
                 scale: *scale,
                 blocks: blocks.clone(),
+                arrow: *arrow,
             },
             Geometry::Hatch { loops, pattern, scale, angle, origin } => Geometry::Hatch {
                 origin: shift(*origin),
@@ -1413,14 +1419,15 @@ impl Geometry {
                 }
             }
             // Its own points first, then the added arrowheads (as the grips list them).
-            (Geometry::Leader { points, content, scale, more, blocks }, i) => {
+            (Geometry::Leader { points, content, scale, more, blocks, arrow }, i) => {
                 let (mut points, mut more) = (points.clone(), more.clone());
                 if let Some(p) = points.get_mut(i) {
                     *p = to;
                 } else if let Some(p) = more.get_mut(i - points.len()) {
                     *p = to;
                 }
-                Geometry::Leader { more, points, content: content.clone(), scale: *scale, blocks: blocks.clone() }
+                let (content, blocks) = (content.clone(), blocks.clone());
+                Geometry::Leader { more, points, content, scale: *scale, blocks, arrow: *arrow }
             }
             (Geometry::Hatch { .. }, _) => self.translated(to - self.bounds().center()),
             (Geometry::Table { position, .. }, _) => self.translated(to - *position),

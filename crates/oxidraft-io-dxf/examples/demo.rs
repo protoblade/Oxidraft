@@ -89,6 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         points: vec![Point::new(82.2, 32.2), Point::new(92.0, 42.0)],
         content: "CONCRETE COLUMN".into(),
         scale: 1.0,
+        arrow: None,
     });
     if let Some(loops) = oxidraft_model::boundary::boundary_at(&doc, Point::new(65.0, 10.0)) {
         doc.add_on_layer(
