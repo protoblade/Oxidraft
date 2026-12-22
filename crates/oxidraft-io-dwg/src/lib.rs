@@ -490,6 +490,7 @@ pub fn write_dxf(doc: &Document) -> Result<Vec<u8>, Error> {
     let version = if newer { DxfVersion::AC1024 } else { DxfVersion::AC1015 };
     let cad = cad(doc, version)?;
     let dxf = DxfWriter::new(&cad).with_version(version).write_to_vec().map_err(|e| e.to_string())?;
+    let dxf = oxidraft_io_dxf::with_null_arrowheads(dxf);
     Ok(if doc.limits_check() { with_limcheck(dxf) } else { dxf })
 }
 
@@ -2263,7 +2264,7 @@ mod tests {
             extra: Default::default(),
         });
         let radial = doc.add(Geometry::RadialDimension {
-            style: None,
+            own: None,
             center: Point::new(80.0, 0.0),
             point: Point::new(80.0, 5.0),
             text_at: Point::new(80.0, 9.0),
@@ -2296,6 +2297,235 @@ mod tests {
     }
 
     #[test]
+    fn arrowheads_and_where_dimensions_have_their_text_survive() {
+        use oxidraft_model::DimArrow::{self, ArchTick, BoxBlank, ClosedFilled, Dot, Oblique};
+        use oxidraft_model::annotation::{DimExtra, DimStyle, TextPlace, affix};
+        let mut doc = Document::new();
+        let drawing = DimStyle {
+            arrows: [BoxBlank, ArchTick],
+            place: TextPlace::Below,
+            no_ext: [true, false],
+            post: affix("<> мм"),
+            ..doc.dim_style()
+        };
+        doc.set_dim_style(drawing);
+        let own = [
+            DimStyle { arrows: [ClosedFilled; 2], post: None, ..drawing },
+            DimStyle { arrows: [Oblique; 2], place: TextPlace::Centered, level: true, ..drawing },
+            DimStyle { arrows: [BoxBlank, Dot], no_ext: [false, true], no_line: [true, false], ..drawing },
+            DimStyle { arrows: [ClosedFilled, DimArrow::None], post: affix("~<>"), place: TextPlace::Above, ..drawing },
+        ];
+        let styles: Vec<_> = own.into_iter().map(Some).chain([None]).collect();
+        for (i, style) in styles.iter().enumerate() {
+            let y = i as f64 * 20.0;
+            doc.add(Geometry::Dimension {
+                p1: Point::new(0.0, y),
+                p2: Point::new(40.0, y),
+                line: Point::new(0.0, y + 10.0),
+                rotation: 0.0,
+                aligned: false,
+                text: None,
+                scale: 1.0,
+                extra: Box::new(DimExtra { style: *style, ..Default::default() }),
+            });
+        }
+        let drawn = |d: &Document| {
+            let texts = d.entities().map(|e| {
+                let parts = d.expanded(e);
+                let texts: Vec<_> = parts
+                    .iter()
+                    .filter_map(|g| match g {
+                        Geometry::Text { content, attach, .. } => Some((content.clone(), *attach)),
+                        _ => None,
+                    })
+                    .collect();
+                (parts.len(), texts)
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let check = |back: &Document, how: &str| {
+            assert_eq!(back.dim_style(), drawing, "{how}");
+            let got: Vec<_> = back.entities().map(|e| e.geometry.own_dim_style()).collect();
+            assert_eq!(got, styles, "{how}");
+            assert_eq!(drawn(back), drawn(&doc), "{how}");
+            // Each kind's block is there once, for AutoCAD.
+            let blocks: Vec<_> = back.blocks().map(|b| b.name.clone()).filter(|n| n.starts_with('_')).collect();
+            assert_eq!(blocks.len(), 5, "{how}: {blocks:?}");
+            assert!(back.entities().all(|e| e.geometry.dim_picture().is_none()), "{how}: drawn the same anyway");
+        };
+        check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+        for version in [Version::R2018, Version::R2010, Version::R2000] {
+            let once = read(&write(&doc, version).unwrap()).unwrap().imported.document;
+            check(&once, &format!("{version:?}"));
+            check(&read(&write(&once, version).unwrap()).unwrap().imported.document, &format!("{version:?} twice"));
+        }
+    }
+
+    #[test]
+    fn dimensions_look_as_the_file_has_them_until_they_change() {
+        use oxidraft_model::{Attach, Color, DimPicture};
+        use std::sync::Arc;
+        let p = Point::new;
+        let mut doc = Document::new();
+        let text = |content: &str| Geometry::Text {
+            look: Default::default(),
+            position: p(20.0, 12.0),
+            height: 2.5,
+            rotation: 0.0,
+            width: 0.0,
+            attach: Attach::MiddleCenter,
+            content: content.into(),
+        };
+        let line = |a, b| Geometry::Line { start: a, end: b };
+        let mut dims = [
+            Geometry::Dimension {
+                p1: p(0.0, 0.0),
+                p2: p(40.0, 0.0),
+                line: p(0.0, 10.0),
+                rotation: 0.0,
+                aligned: false,
+                text: None,
+                scale: 1.0,
+                extra: Default::default(),
+            },
+            Geometry::RadialDimension {
+                center: p(0.0, 0.0),
+                point: p(10.0, 0.0),
+                text_at: p(20.0, 12.0),
+                diameter: true,
+                text: None,
+                scale: 1.0,
+                own: None,
+            },
+        ];
+        // An arrowhead and a fraction Oxidraft doesn't draw.
+        let parts = [
+            (line(p(0.0, 10.0), p(40.0, 10.0)), Color::Index(1)),
+            (line(p(0.0, 10.0), p(3.0, 13.0)), Color::ByBlock),
+            (text("Ø1'-3 1/2\""), Color::Index(3)),
+        ];
+        for g in &mut dims {
+            let picture = DimPicture::new(g, parts.to_vec()).expect("not what Oxidraft draws");
+            g.set_dim_picture(Some(Arc::new(picture)));
+            doc.add(g.clone());
+        }
+        let check = |back: &Document, how: &str| {
+            assert_eq!(back.entities().count(), 2, "{how}");
+            for e in back.entities() {
+                let got = e.geometry.colored_primitives().unwrap();
+                let look = |v: &[(Geometry, Color)]| {
+                    let of = |(g, c): &(Geometry, Color)| match g {
+                        Geometry::Line { start, end } => format!("{c:?} {start:.6?} {end:.6?}"),
+                        Geometry::Text { content, height, .. } => format!("{c:?} {content} {height}"),
+                        _ => String::new(),
+                    };
+                    v.iter().map(of).collect::<Vec<_>>()
+                };
+                assert_eq!(look(&got), look(&parts), "{how}");
+                // Moved, it's the same; stretched, it's drawn anew.
+                let moved = e.geometry.translated(p(5.0, 5.0));
+                assert_eq!(moved.colored_primitives().unwrap().len(), 3, "{how}");
+                let mut longer = e.geometry.clone();
+                match &mut longer {
+                    Geometry::Dimension { p2, .. } => p2.x = 50.0,
+                    Geometry::RadialDimension { point, .. } => point.x = 12.0,
+                    _ => unreachable!(),
+                }
+                let says = longer.primitives().unwrap().iter().any(|g| match g {
+                    Geometry::Text { content, .. } => content.contains("50") || content.contains("24"),
+                    _ => false,
+                });
+                assert!(says, "{how}");
+            }
+        };
+        check(&doc, "as made");
+        check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+        for version in [Version::R2018, Version::R2010, Version::R2000] {
+            check(&read(&write(&doc, version).unwrap()).unwrap().imported.document, &format!("{version:?}"));
+        }
+    }
+
+    #[test]
+    fn a_drawings_own_hatch_patterns_survive() {
+        use oxidraft_model::HatchPattern;
+        use oxidraft_model::hatch::{CustomPattern, PatternDef, PatternKind, PatternLine};
+        let p = Point::new;
+        let line =
+            |angle: f64, base, offset, dashes: &[f64]| PatternLine { angle, base, offset, dashes: dashes.to_vec() };
+        let defs = [
+            (
+                "OFFICE",
+                PatternKind::Custom,
+                vec![
+                    line(45.0, p(0.0, 0.0), p(-2.0, 2.0), &[3.0, -1.0, 0.0, -1.0]),
+                    line(0.0, p(1.0, 0.5), p(0.0, 4.0), &[]),
+                ],
+            ),
+            ("ZIGZAG_X", PatternKind::Predefined, vec![line(90.0, p(0.0, 0.0), p(-3.0, 3.0), &[3.0, -3.0])]),
+        ];
+        let mut doc = Document::new();
+        for (name, kind, lines) in defs {
+            let pattern = HatchPattern::Custom(CustomPattern::new(PatternDef { name: name.into(), kind, lines }));
+            doc.add(Geometry::Hatch {
+                origin: p(1.0, 2.0),
+                loops: vec![
+                    [p(0.0, 0.0), p(50.0, 0.0), p(50.0, 50.0), p(0.0, 50.0)].map(oxidraft_model::Vertex::at).to_vec(),
+                ],
+                pattern,
+                scale: 2.0,
+                angle: 30.0,
+            });
+        }
+        let drawn = |d: &Document| -> Vec<Vec<String>> {
+            d.entities().map(|e| d.expanded(e).iter().map(|g| format!("{g:.5?}")).collect()).collect()
+        };
+        let check = |back: &Document, how: &str| {
+            let of = |d: &Document| -> Vec<_> {
+                d.entities()
+                    .map(|e| match &e.geometry {
+                        Geometry::Hatch { pattern, scale, angle, .. } => {
+                            (pattern.name().to_string(), (scale * 1e6).round(), (angle * 1e6).round())
+                        }
+                        _ => unreachable!("{how}"),
+                    })
+                    .collect()
+            };
+            assert_eq!(of(back), of(&doc), "{how}");
+            assert_eq!(drawn(back), drawn(&doc), "{how}");
+        };
+        check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+        for version in [Version::R2018, Version::R2010, Version::R2000] {
+            check(&read(&write(&doc, version).unwrap()).unwrap().imported.document, &format!("{version:?}"));
+        }
+    }
+
+    #[test]
+    fn multi_line_texts_keep_their_colors() {
+        use oxidraft_model::{Attach, Color};
+        let mut doc = Document::new();
+        let colors = [Color::ByLayer, Color::Index(3), Color::ByBlock];
+        for color in colors {
+            let text = Geometry::Text {
+                look: Default::default(),
+                position: Point::ORIGIN,
+                height: 2.5,
+                rotation: 0.0,
+                width: 50.0,
+                attach: Attach::TopLeft,
+                content: "A\nB".into(),
+            };
+            doc.add_on_layer(text, "0", color);
+        }
+        let check = |back: &Document, how: &str| {
+            assert_eq!(back.entities().map(|e| e.color).collect::<Vec<_>>(), colors, "{how}");
+        };
+        check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+        for version in [Version::R2018, Version::R2000] {
+            check(&read(&write(&doc, version).unwrap()).unwrap().imported.document, &format!("{version:?}"));
+        }
+    }
+
+    #[test]
     fn dimensions_keep_their_own_styles_and_scales() {
         use oxidraft_model::annotation::{DimStyle, DropZeros};
         let mut doc = Document::new();
@@ -2312,8 +2542,9 @@ mod tests {
             separator: ',',
             ..drawing
         };
-        let (scale, style, text) = (2.5, Some(Box::new(own)), None);
         let extra = Box::new(oxidraft_model::annotation::DimExtra { style: Some(own), ..Default::default() });
+        let (scale, style, text) = (2.5, own, None);
+        let own = Some(Box::new(oxidraft_model::DimOwn::from(own)));
         let p = Point::new;
         let kinds = [
             Geometry::Dimension {
@@ -2333,7 +2564,7 @@ mod tests {
                 diameter: true,
                 text: text.clone(),
                 scale,
-                style: style.clone(),
+                own: own.clone(),
             },
             Geometry::AngularDimension {
                 vertex: p(0.0, 50.0),
@@ -2342,7 +2573,7 @@ mod tests {
                 arc: p(5.0, 55.0),
                 text: text.clone(),
                 scale,
-                style: style.clone(),
+                own: own.clone(),
             },
             Geometry::OrdinateDimension {
                 feature: p(100.0, 100.0),
@@ -2350,7 +2581,7 @@ mod tests {
                 x_datum: true,
                 text,
                 scale,
-                style,
+                own,
             },
         ];
         for g in &kinds {
@@ -2373,7 +2604,7 @@ mod tests {
             for (got, want) in all.iter().zip(kinds.iter().chain(&kinds)) {
                 assert_eq!(
                     (got.name(), got.own_dim_style(), got.dim_scale()),
-                    (want.name(), Some(own), Some(scale)),
+                    (want.name(), Some(style), Some(scale)),
                     "{how}"
                 );
                 assert_eq!(got.primitives().map(|p| p.len()), want.primitives().map(|p| p.len()), "{how}");

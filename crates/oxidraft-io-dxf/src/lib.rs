@@ -13,8 +13,8 @@ use dxf::{Color as DxfColor, Drawing, Point as DxfPoint};
 use oxidraft_geom::Point;
 use oxidraft_model::annotation::TagShape;
 use oxidraft_model::{
-    Attach, Attribute, AttributeDisplay, Block, BlockEntity, Color, Document, Ellipse, EntityId, Geometry,
-    HatchPattern, Layer, Linetype, Lineweight, MODEL, Placement, Space, Spline, Vertex, Xref, XrefStatus,
+    Attach, Attribute, AttributeDisplay, Block, BlockEntity, Color, DimArrow, DimPicture, Document, Ellipse, EntityId,
+    Geometry, HatchPattern, Layer, Linetype, Lineweight, MODEL, Placement, Space, Spline, Vertex, Xref, XrefStatus,
     annotation::{LeaderArrow, LeaderStyle, angle_around, decode_control_codes, two_line_angle},
     constant_width, hatch, is_dependent, linetype,
 };
@@ -266,47 +266,63 @@ struct Exporter {
 }
 
 impl Exporter {
-    fn anonymous_block(&mut self, prefix: char, entities: Vec<EntityType>, layer: &str) -> String {
-        let name = (self.blocks.len() + 1..)
-            .map(|i| format!("*{prefix}{i}"))
-            .find(|n| !self.taken.contains(&n.to_ascii_uppercase()))
-            .unwrap_or_default();
+    /// Makes a block of `parts`, each with its color.
+    fn block(&mut self, name: &str, parts: &[(Geometry, Color)], layer: &str) {
+        let mut entities = Vec::new();
+        for (g, color) in parts {
+            // Fills are SOLIDs, as in AutoCAD's own dimension blocks.
+            let made = match g {
+                Geometry::Hatch { loops, pattern: HatchPattern::Solid, .. } => solids(loops),
+                _ => self.entities(g, layer),
+            };
+            entities.extend(made.into_iter().map(|t| {
+                let mut e = DxfEntity::new(t);
+                e.common.layer = layer.to_string();
+                e.common.color = to_dxf_color(*color);
+                e.common.line_type_name = "BYBLOCK".into();
+                e.common.lineweight_enum_value = Lineweight::ByBlock.to_dxf();
+                e
+            }));
+        }
         self.taken.insert(name.to_ascii_uppercase());
-        self.blocks.push(dxf::Block {
-            name: name.clone(),
-            entities: entities
-                .into_iter()
-                .map(|t| {
-                    let mut e = DxfEntity::new(t);
-                    e.common.layer = layer.to_string();
-                    e.common.color = DxfColor::by_block();
-                    e.common.line_type_name = "BYBLOCK".into();
-                    e.common.lineweight_enum_value = Lineweight::ByBlock.to_dxf();
-                    e
-                })
-                .collect(),
-            ..Default::default()
-        });
-        name
+        self.blocks.push(dxf::Block { name: name.into(), entities, ..Default::default() });
     }
 
     /// A dimension's drawn parts as an anonymous `*D` block, which other
-    /// programs show as-is, and where its text sits.
+    /// programs show as-is, and where its text's middle is.
     fn dimension_block(&mut self, g: &Geometry, layer: &str) -> (String, Option<Point>) {
-        let primitives = g.primitives().unwrap_or_default();
-        // Arrowheads are SOLIDs, as in AutoCAD's own dimension blocks.
-        let parts: Vec<EntityType> = primitives
-            .iter()
-            .flat_map(|p| match p {
-                Geometry::Hatch { loops, pattern: HatchPattern::Solid, .. } => solids(loops),
-                _ => self.entities(p, layer),
-            })
-            .collect();
-        let text_mid = primitives.iter().find_map(|p| match p {
-            Geometry::Text { position, .. } => Some(*position),
+        let parts = g.colored_primitives().unwrap_or_default();
+        let name = (self.blocks.len() + 1..)
+            .map(|i| format!("*D{i}"))
+            .find(|n| !self.taken.contains(n.as_str()))
+            .unwrap_or_default();
+        self.block(&name, &parts, layer);
+        let text_mid = parts.iter().find_map(|(p, _)| match p {
+            Geometry::Text { position, height, rotation, width, attach, content, look } => {
+                let b =
+                    oxidraft_model::annotation::text_box(*position, *height, *rotation, *width, *attach, content, look);
+                Some(b[0].midpoint(b[2]))
+            }
             _ => None,
         });
-        (self.anonymous_block('D', parts, layer), text_mid)
+        (name, text_mid)
+    }
+
+    /// The blocks of the arrowheads dimensions use, but for those the
+    /// drawing has.
+    fn arrow_blocks(&mut self, doc: &Document) {
+        let in_blocks = doc.blocks().flat_map(|b| b.entities.iter().map(|e| &e.geometry));
+        let all = doc.all_entities().map(|e| &e.geometry).chain(in_blocks);
+        let own = all.filter_map(Geometry::own_dim_style).chain([doc.dim_style()]).flat_map(|s| s.arrows);
+        for arrow in own.filter(|a| *a != DimArrow::ClosedFilled) {
+            let name = arrow.block_name();
+            if !self.taken.contains(&name.to_ascii_uppercase()) {
+                // One unit long, pointing right.
+                let parts = arrow.parts(Point::ORIGIN, Point::new(-1.0, 0.0), 1.0);
+                let parts: Vec<_> = parts.into_iter().map(|g| (g, Color::ByBlock)).collect();
+                self.block(name, &parts, "0");
+            }
+        }
     }
 
     /// DXF entities for one object.
@@ -441,7 +457,9 @@ impl Exporter {
                     dimension_base: dxf::entities::DimensionBase {
                         block_name,
                         definition_point_1: to_dxf(on_line),
-                        text_mid_point: to_dxf(text_mid.unwrap_or(*line)),
+                        // The text's middle; of one put somewhere by hand,
+                        // where on the line that is.
+                        text_mid_point: to_dxf(extra.text_at.or(text_mid).unwrap_or(*line)),
                         dimension_type: if *aligned {
                             DimensionType::Aligned
                         } else {
@@ -1008,6 +1026,7 @@ fn read_dynamic_blocks(doc: &mut Document, raw: &layout_dxf::RawLayouts) {
 pub const EMBEDDED_RECORD: &str = "OXIDRAFT_EMBEDDED";
 
 /// The hyperlink address of a file embedded in the drawing.
+pub use dim_xdata::with_null_arrowheads;
 pub use oxidraft_model::EMBEDDED_PREFIX;
 
 fn read_embedded(doc: &mut Document, raw: &layout_dxf::RawLayouts) {
@@ -1452,6 +1471,7 @@ fn build(doc: &Document) -> Built {
         block.set_is_anonymous(b.name.starts_with('*'));
         blocks.push(block);
     }
+    ex.arrow_blocks(doc);
     // Objects are written in draw order, which is the order AutoCAD draws
     // them in when there's no SORTENTSTABLE.
     let mut entities: Vec<(DxfEntity, &Geometry, EntityId)> = Vec::new();
@@ -1828,7 +1848,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
             }
         }
         EntityType::OrdinateDimension(d) => Geometry::OrdinateDimension {
-            style: None,
+            own: None,
             feature: from_dxf(&d.definition_point_2),
             leader_end: from_dxf(&d.definition_point_3),
             x_datum: d.dimension_base.is_ordinate_x_type,
@@ -1836,7 +1856,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
             scale: 1.0,
         },
         EntityType::RadialDimension(d) => Geometry::RadialDimension {
-            style: None,
+            own: None,
             center: from_dxf(&d.dimension_base.definition_point_1),
             point: from_dxf(&d.definition_point_2),
             text_at: from_dxf(&d.dimension_base.text_mid_point),
@@ -1847,7 +1867,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
         EntityType::DiameterDimension(d) => {
             let point = from_dxf(&d.definition_point_2);
             Geometry::RadialDimension {
-                style: None,
+                own: None,
                 center: point.midpoint(from_dxf(&d.dimension_base.definition_point_1)),
                 point,
                 text_at: from_dxf(&d.dimension_base.text_mid_point),
@@ -1871,7 +1891,7 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
                 let (p1, p2) = angle_around(p4, p2, p3, arc);
                 (p4, p1, p2, arc)
             };
-            Geometry::AngularDimension { style: None, vertex, p1, p2, arc, text: dimension_override(base), scale: 1.0 }
+            Geometry::AngularDimension { own: None, vertex, p1, p2, arc, text: dimension_override(base), scale: 1.0 }
         }
         // A 2D SOLID: its corners go 1-2-4-3 around; a triangle repeats the third.
         EntityType::Solid(s) => {
@@ -1909,6 +1929,16 @@ fn geometry_from_dxf(specific: &EntityType) -> Option<Geometry> {
     })
 }
 
+/// An object's color. Oxidraft up to 0.11.7 saved every MTEXT as black (18
+/// is as near as the palette gets), whatever it was, which is most often
+/// its layer's color.
+fn entity_color(e: &DxfEntity, styles: &dimstyle_dxf::Styles) -> Color {
+    match from_dxf_color(&e.common.color) {
+        Color::Index(18) if styles.old && matches!(e.specific, EntityType::MText(_)) => Color::ByLayer,
+        color => color,
+    }
+}
+
 /// A dimension's text override; empty and `<>` mean the measurement.
 fn dimension_override(base: &dxf::entities::DimensionBase) -> Option<String> {
     Some(base.text.clone()).filter(|t| !t.is_empty() && t != "<>")
@@ -1921,6 +1951,8 @@ fn style_dimension(
     e: &DxfEntity,
     styles: &dimstyle_dxf::Styles,
     drawing: oxidraft_model::annotation::DimStyle,
+    pictures: &DimBlocks,
+    doc: &Document,
     paper: bool,
 ) {
     let base = match &e.specific {
@@ -1931,18 +1963,88 @@ fn style_dimension(
         EntityType::OrdinateDimension(d) => &d.dimension_base,
         _ => return,
     };
-    let plain = dimstyle_dxf::Style { style: drawing, scale: 1.0, leader_arrow: None };
-    let mut own = styles.named(&base.dimension_style_name).unwrap_or(plain);
-    own.set_all(&dim_xdata::overrides(&e.common.x_data));
+    let mut own = styles.named(&base.dimension_style_name).unwrap_or(dimstyle_dxf::Style::new(drawing));
+    dim_xdata::override_style(&mut own, &e.common.x_data, pictures.records);
+    let mut style = own.settled();
     // A negative factor counts in paper space only.
-    let factor = own.style.linear_factor;
-    own.style.linear_factor = if factor < 0.0 && !paper { 1.0 } else { factor.abs() };
+    let factor = style.linear_factor;
+    style.linear_factor = if factor < 0.0 && !paper { 1.0 } else { factor.abs() };
     if let Some(scale) = g.dim_scale_mut() {
         *scale = own.scale;
     }
-    g.set_own_dim_style((own.style != drawing).then_some(own.style));
+    g.set_own_dim_style((style != drawing).then_some(style));
     if let Geometry::Dimension { extra, .. } = g {
         dim_xdata::read(&e.common.x_data, extra);
+    }
+    // Where a copied one's block goes.
+    let by = match &e.specific {
+        EntityType::RotatedDimension(d) => from_dxf(&d.insertion_point),
+        _ => Point::ORIGIN,
+    };
+    let mut parts = pictures.parts(&base.block_name, &e.common.layer, doc, 0);
+    if by != Point::ORIGIN {
+        parts.iter_mut().for_each(|(p, _)| *p = p.translated(by));
+    }
+    // Letters lost on the way are drawn anew.
+    let whole =
+        |(p, _): &(Geometry, Color)| !matches!(p, Geometry::Text { content, .. } if content.contains('\u{fffd}'));
+    if !styles.old && parts.iter().all(whole) {
+        let picture = oxidraft_model::annotation::with_dim_style(drawing, || DimPicture::new(g, parts));
+        g.set_dim_picture(picture.map(std::sync::Arc::new));
+    }
+}
+
+/// The blocks dimensions are drawn as in the file, with the arrowheads
+/// those refer to.
+struct DimBlocks<'a> {
+    blocks: HashMap<String, &'a dxf::Block>,
+    hatches: &'a [hatch_dxf::RawHatch],
+    /// The block records' names, by handle.
+    records: &'a HashMap<u64, String>,
+}
+
+impl DimBlocks<'_> {
+    /// What the block `name` shows for a dimension on `layer`, each part
+    /// with its color (ByBlock: the dimension's).
+    fn parts(&self, name: &str, layer: &str, doc: &Document, depth: usize) -> Vec<(Geometry, Color)> {
+        let Some(block) = self.blocks.get(&name.to_ascii_uppercase()).filter(|_| depth < 4) else { return Vec::new() };
+        // On another layer than the dimension it keeps that one's color.
+        let colored = |color: Color, on: &str| match doc.layer(on) {
+            Some(l) if color == Color::ByLayer && on != "0" && !on.eq_ignore_ascii_case(layer) => Color::Index(l.color),
+            _ => color,
+        };
+        let base = from_dxf(&block.base_point);
+        let mut out = Vec::new();
+        for e in &block.entities {
+            let color = colored(from_dxf_color(&e.common.color), &e.common.layer);
+            match geometry_from_dxf(&e.specific) {
+                // Where it was measured from, on a layer that isn't plotted.
+                None | Some(Geometry::Point { .. }) => {}
+                Some(Geometry::Insert { block, placement, .. }) => {
+                    let inner = self.blocks.get(&block.to_ascii_uppercase()).map(|b| from_dxf(&b.base_point));
+                    let place = |g: &Geometry| placement.place(inner.unwrap_or_default(), g);
+                    let parts = self.parts(&block, layer, doc, depth + 1).into_iter();
+                    out.extend(parts.map(|(g, c)| (place(&g), if c == Color::ByBlock { color } else { c })));
+                }
+                Some(mut g) => {
+                    if let Geometry::Text { look, content, .. } = &mut g {
+                        // AutoCAD's sign for a diameter there, which few fonts have.
+                        *content = content.replace('\u{2205}', "Ø");
+                        // MTEXT's width factor and slant are its style's.
+                        if let (EntityType::MText(_), Some(style)) = (&e.specific, doc.text_style(&look.style)) {
+                            (look.width_factor, look.oblique) = (style.width_factor, style.oblique);
+                        }
+                    }
+                    out.push((g, color));
+                }
+            }
+        }
+        let hatches = self.hatches.iter().filter(|h| h.block.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(name)));
+        out.extend(hatches.map(|h| (h.geometry.clone(), colored(h.color, &h.layer))));
+        if depth == 0 && base != Point::ORIGIN {
+            out.iter_mut().for_each(|(g, _)| *g = g.translated(-base));
+        }
+        out
     }
 }
 
@@ -1960,8 +2062,7 @@ fn style_leader(
     if let (Geometry::Leader { scale, arrow, .. }, EntityType::Leader(l)) = (&mut *g, &e.specific)
         && !l.dimension_style_name.is_empty()
     {
-        let plain = dimstyle_dxf::Style { style: drawing, scale: 1.0, leader_arrow: None };
-        let mut own = styles.named(&l.dimension_style_name).unwrap_or(plain);
+        let mut own = styles.named(&l.dimension_style_name).unwrap_or(dimstyle_dxf::Style::new(drawing));
         own.set_all(&dim_xdata::overrides(&e.common.x_data));
         let size = own.style.arrow_size * own.scale;
         if size > 0.0 && leaders.arrow_size > 0.0 {
@@ -2190,6 +2291,12 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
     // block by block, object by object.
     let block_styles = block_styles.as_deref().and_then(|s| styles_by_block(drawing, s));
     let block_style = |block: usize, entity: usize| block_styles.as_ref().map(|s| s[block][entity]);
+    let dim_blocks = DimBlocks {
+        // One that says none has the model's, in the dxf crate.
+        blocks: drawing.blocks().filter(|b| !is_space(&b.name)).map(|b| (b.name.to_ascii_uppercase(), b)).collect(),
+        hatches: &raw.hatches,
+        records: &raw.layouts.records,
+    };
     let mut block_handles = HashMap::new();
     for (bi, b) in drawing.blocks().enumerate() {
         if is_space(&b.name) {
@@ -2219,13 +2326,13 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
             match geometry_from_dxf(&e.specific) {
                 Some(mut geometry) => {
                     style_attributes(&mut geometry, block_style(bi, ei), &e.common.layer);
-                    style_dimension(&mut geometry, e, &dim_styles, dim_style, false);
+                    style_dimension(&mut geometry, e, &dim_styles, dim_style, &dim_blocks, &doc, false);
                     style_leader(&mut geometry, e, &dim_styles, dim_style, leader_style, &raw.layouts.records);
                     attach_clip(&mut geometry, e, &raw.clips);
                     block_handles.insert(e.common.handle.0, (b.name.clone(), entities.len()));
                     entities.push(BlockEntity {
                         layer: e.common.layer.clone(),
-                        color: from_dxf_color(&e.common.color),
+                        color: entity_color(e, &dim_styles),
                         linetype: linetype_from_dxf(&e.common.line_type_name),
                         lineweight: lineweight_from_dxf(e.common.lineweight_enum_value),
                         geometry,
@@ -2294,12 +2401,12 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                 wipeouts.mend(&mut g, e.common.handle.0);
                 style_attributes(&mut g, style, &e.common.layer);
                 attach_clip(&mut g, e, &raw.clips);
-                style_dimension(&mut g, e, &dim_styles, dim_style, space != MODEL);
+                style_dimension(&mut g, e, &dim_styles, dim_style, &dim_blocks, &doc, space != MODEL);
                 style_leader(&mut g, e, &dim_styles, dim_style, leader_style, &raw.layouts.records);
                 if let Some(table) = table_xdata::read(&e.common.x_data) {
                     g = table;
                 }
-                let (color, linetype) = (from_dxf_color(&e.common.color), linetype_from_dxf(&e.common.line_type_name));
+                let (color, linetype) = (entity_color(e, &dim_styles), linetype_from_dxf(&e.common.line_type_name));
                 let id = doc.add_with(
                     g,
                     &e.common.layer,
@@ -2349,7 +2456,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                     wipeouts.mend(&mut g, e.common.handle.0);
                     style_attributes(&mut g, block_style(bi, ei), &e.common.layer);
                     attach_clip(&mut g, e, &raw.clips);
-                    style_dimension(&mut g, e, &dim_styles, dim_style, true);
+                    style_dimension(&mut g, e, &dim_styles, dim_style, &dim_blocks, &doc, true);
                     style_leader(&mut g, e, &dim_styles, dim_style, leader_style, &raw.layouts.records);
                     if let Some(table) = table_xdata::read(&e.common.x_data) {
                         g = table;
@@ -2357,7 +2464,7 @@ fn from_drawing_styled(drawing: &Drawing, raw: Raw) -> Imported {
                     let id = doc.add_with(
                         g,
                         &e.common.layer,
-                        from_dxf_color(&e.common.color),
+                        entity_color(e, &dim_styles),
                         &linetype_from_dxf(&e.common.line_type_name),
                         lineweight_from_dxf(e.common.lineweight_enum_value),
                         oxidraft_model::Transparency::from_dxf(e.common.transparency),
@@ -2592,8 +2699,9 @@ pub fn write<W: Write>(doc: &Document, writer: &mut W) -> Result<(), Error> {
 /// (some objects are written as several entities).
 pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<HashMap<EntityId, Vec<u64>>, Error> {
     let mut buf = Vec::new();
-    let (drawing, hatches, styles, handles) =
-        oxidraft_model::annotation::with_leader_style(doc.leader_style(), || build(doc));
+    let (drawing, hatches, styles, handles) = oxidraft_model::annotation::with_dim_style(doc.dim_style(), || {
+        oxidraft_model::annotation::with_leader_style(doc.leader_style(), || build(doc))
+    });
     drawing.save(&mut buf)?;
     // The names below are found in, and put into, plain text.
     let buf = letters::as_utf8(&buf);
@@ -2614,7 +2722,7 @@ pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<Ha
     let fixed = set_header_value(&fixed, "$CELWEIGHT", &celweight);
     let fixed = underlay_dxf::rename_type(&fixed, "UNDERLAYDEFINITION", "PDFDEFINITION");
     let fixed = clip_dxf::drop_unused_planes(&fixed);
-    let fixed = fix_handles(&xdata_before_attributes(&drop_handleless_mtext(&fixed)));
+    let fixed = fix_handles(&xdata_before_attributes(&drop_mtext_backgrounds(&drop_handleless_mtext(&fixed))));
     let fixed = letters::escaped(hatch_dxf::insert_hatches(&fixed, &hatches));
     writer.write_all(&fixed).map_err(Error::IoError)?;
     Ok(handles)
@@ -2641,6 +2749,27 @@ fn drop_handleless_mtext(dxf: &[u8]) -> Vec<u8> {
         }
     }
     if dropped { out.into_bytes() } else { dxf.to_vec() }
+}
+
+/// The dxf crate gives every MTEXT a background's colors, needed or not,
+/// where one of black (420) is taken for the text's own.
+fn drop_mtext_backgrounds(dxf: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(dxf);
+    let mut out = String::with_capacity(text.len());
+    let (mut in_mtext, mut xdata) = (false, false);
+    for pair in text.split_inclusive('\n').collect::<Vec<_>>().chunks(2) {
+        let (code, value) = (pair[0].trim(), pair.get(1).map_or("", |v| v.trim()));
+        match code {
+            "0" => (in_mtext, xdata) = (false, false),
+            "100" => in_mtext = value == "AcDbMText",
+            "1001" => xdata = true,
+            _ => {}
+        }
+        if !(in_mtext && !xdata && matches!(code, "63" | "420" | "430" | "441")) {
+            out.extend(pair.iter().copied());
+        }
+    }
+    out.into_bytes()
 }
 
 /// The dxf crate writes the XDATA of an INSERT with attributes (or of a
@@ -2952,15 +3081,16 @@ pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
     let bytes = underlay_dxf::rename_type(&bytes, "AcDb2LineAngularDimension", "AcDb3PointAngularDimension");
     let drawing = Drawing::load_with_encoding(&mut &*bytes, encoding_rs::UTF_8)?;
     let hatches = hatch_dxf::read_hatches(&bytes);
+    let layouts = layout_dxf::read(&bytes);
     let raw = Raw {
         attributes: attribute_styles(&bytes),
         layer_flags: layer_flags(&bytes),
         left_out: left_out(&bytes, &drawing, &hatches),
         hatches,
         clips: clip_dxf::read_clips(&bytes),
-        layouts: layout_dxf::read(&bytes),
         linetypes: ltype_dxf::read_elements(&bytes),
-        dim_styles: dimstyle_dxf::Styles::read(&bytes),
+        dim_styles: dimstyle_dxf::Styles::read(&bytes, &layouts.records),
+        layouts,
     };
     Ok(from_drawing_styled(&drawing, raw))
 }
@@ -3412,7 +3542,10 @@ mod tests {
     }
 
     fn dimension_texts(doc: &Document) -> Vec<String> {
+        // As they'd be drawn anew.
         let says = |g: &Geometry| {
+            let mut g = g.clone();
+            g.set_dim_picture(None);
             oxidraft_model::annotation::with_dim_style(doc.dim_style(), || g.primitives())?
                 .into_iter()
                 .find_map(|p| if let Geometry::Text { content, .. } = p { Some(content) } else { None })
@@ -3497,6 +3630,54 @@ mod tests {
     }
 
     #[test]
+    fn what_older_versions_saved_looks_as_it_did() {
+        use oxidraft_model::Attach;
+        use oxidraft_model::annotation::TextPlace;
+        let mut doc = Document::new();
+        doc.add(Geometry::Text {
+            look: Default::default(),
+            position: Point::ORIGIN,
+            height: 2.5,
+            rotation: 0.0,
+            width: 50.0,
+            attach: Attach::TopLeft,
+            content: "A\nB".into(),
+        });
+        let mut out = Vec::new();
+        write(&doc, &mut out).unwrap();
+        // They left the dxf crate's values in the style's record: its
+        // DIMFRAC of 12 tells. And acadrust made each MTEXT black.
+        let text = String::from_utf8(out).unwrap();
+        let file = |fraction: &str| {
+            let (mut kind, mut out) = ("", String::new());
+            let lines: Vec<&str> = text.lines().collect();
+            for pair in lines.as_chunks::<2>().0 {
+                let (code, value) = (pair[0].trim(), pair[1]);
+                if code == "0" {
+                    kind = value;
+                }
+                let value = match (kind, code) {
+                    ("DIMSTYLE", "77") => "0",
+                    ("DIMSTYLE", "73") => "1",
+                    ("DIMSTYLE", "276") => fraction,
+                    _ => value,
+                };
+                out.push_str(&format!("{code}\r\n{value}\r\n"));
+                if (kind, code) == ("MTEXT", "8") {
+                    out.push_str("62\r\n18\r\n");
+                }
+            }
+            let header = out.replace("$DIMTAD\r\n70\r\n     1", "$DIMTAD\r\n70\r\n0");
+            assert_ne!(header, out);
+            read(&mut header.as_bytes()).unwrap().document
+        };
+        let (old, new) = (file("12"), file("0"));
+        let color = |d: &Document| d.entities().next().unwrap().color;
+        assert_eq!((old.dim_style(), color(&old)), (doc.dim_style(), Color::ByLayer));
+        assert_eq!((new.dim_style().place, color(&new)), (TextPlace::Centered, Color::Index(18)), "another program's");
+    }
+
+    #[test]
     fn the_standard_style_older_versions_wrote_is_ignored() {
         let mut doc = Document::new();
         doc.add(Geometry::Dimension {
@@ -3526,7 +3707,7 @@ mod tests {
     fn roundtrip_ordinate_dimensions_and_arc_ones_as_their_graphics() {
         let mut doc = Document::new();
         let ordinate = Geometry::OrdinateDimension {
-            style: None,
+            own: None,
             feature: Point::new(30.0, 20.0),
             leader_end: Point::new(32.0, 40.0),
             x_datum: true,
@@ -3535,7 +3716,7 @@ mod tests {
         };
         doc.add(ordinate.clone());
         doc.add(Geometry::ArcLengthDimension {
-            style: None,
+            own: None,
             center: Point::ORIGIN,
             radius: 10.0,
             start_angle: 0.0,
@@ -3766,7 +3947,7 @@ mod tests {
             scale: 1.0,
         };
         let radius = Geometry::RadialDimension {
-            style: None,
+            own: None,
             center: Point::new(50.0, 50.0),
             point: Point::new(55.0, 50.0),
             text_at: Point::new(60.0, 50.0),
@@ -3775,7 +3956,7 @@ mod tests {
             scale: 1.0,
         };
         let diameter = Geometry::RadialDimension {
-            style: None,
+            own: None,
             center: Point::new(50.0, 50.0),
             point: Point::new(50.0, 55.0),
             text_at: Point::new(50.0, 52.0),
@@ -3784,7 +3965,7 @@ mod tests {
             scale: 1.0,
         };
         let angular = Geometry::AngularDimension {
-            style: None,
+            own: None,
             vertex: Point::new(20.0, 0.0),
             p1: Point::new(30.0, 0.0),
             p2: Point::new(20.0, 10.0),

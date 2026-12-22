@@ -18,7 +18,7 @@ impl DimOrdinate {
     fn dimension(&self, feature: Point, end: Point) -> Geometry {
         let (dx, dy) = ((end.x - feature.x).abs(), (end.y - feature.y).abs());
         let x_datum = self.datum.unwrap_or(dy >= dx);
-        Geometry::OrdinateDimension { style: None, feature, leader_end: end, x_datum, text: None, scale: self.scale }
+        Geometry::OrdinateDimension { own: None, feature, leader_end: end, x_datum, text: None, scale: self.scale }
     }
 }
 
@@ -70,7 +70,7 @@ impl DimArc {
         let (center, radius, start_angle, end_angle) = self.arc?;
         let dim_radius = center.distance(at).max(EPSILON);
         Some(Geometry::ArcLengthDimension {
-            style: None,
+            own: None,
             center,
             radius,
             start_angle,
@@ -179,7 +179,7 @@ impl Command for DimJogged {
                     (Some(_), None) => self.point = Some(center.polar(radius, center.angle_to(p))),
                     (Some(o), Some(point)) => {
                         let g = Geometry::JoggedDimension {
-                            style: None,
+                            own: None,
                             center,
                             point,
                             center_override: o,
@@ -202,7 +202,7 @@ impl Command for DimJogged {
         match (self.circle, self.center_override, self.point) {
             (Some((center, _)), Some(o), Some(point)) => {
                 vec![Geometry::JoggedDimension {
-                    style: None,
+                    own: None,
                     center,
                     point,
                     center_override: o,

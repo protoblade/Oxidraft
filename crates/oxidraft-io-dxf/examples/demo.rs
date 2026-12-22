@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Color::Index(9),
     );
     doc.add(Geometry::AngularDimension {
-        style: None,
+        own: None,
         vertex: Point::new(60.0, 0.0),
         p1: Point::new(100.0, 0.0),
         p2: Point::new(60.0, 60.0),

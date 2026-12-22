@@ -1461,7 +1461,7 @@ impl OxidraftApp {
             }
             return;
         }
-        let spacing_px = pattern.families().iter().map(|f| f.1).fold(f64::INFINITY, f64::min) * scale * self.view.scale;
+        let spacing_px = pattern.spacing() * scale * self.view.scale;
         let fill = |color: egui::Color32| {
             let mut mesh = egui::Mesh::default();
             for t in hatch::triangles(&polys) {
@@ -1491,12 +1491,22 @@ impl OxidraftApp {
             fill(stroke.color);
         } else if spacing_px < 2.0 {
             fill(stroke.color.gamma_multiply(0.3));
-        } else if let Some(lines) = hatch::pattern_lines(&polys, *pattern, *scale, *angle, *origin, 20_000) {
-            for (a, b) in lines {
-                painter.line_segment(
-                    [self.view.to_screen(rect, a), self.view.to_screen(rect, b)],
-                    Stroke::new(1.0, stroke.color),
-                );
+        } else {
+            let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()]
+                .map(|c| self.view.to_world(rect, c));
+            let seen = Aabb::from_points(corners[0], corners[2]).union(Aabb::from_points(corners[1], corners[3]));
+            match hatch::pattern_lines(&polys, *pattern, *scale, *angle, *origin, Some(seen), 20_000) {
+                Some(lines) => {
+                    for (a, b) in lines {
+                        let (a, b) = (self.view.to_screen(rect, a), self.view.to_screen(rect, b));
+                        if a == b {
+                            painter.circle_filled(a, 0.8, stroke.color);
+                        } else {
+                            painter.line_segment([a, b], Stroke::new(1.0, stroke.color));
+                        }
+                    }
+                }
+                None => fill(stroke.color.gamma_multiply(0.3)),
             }
         }
     }

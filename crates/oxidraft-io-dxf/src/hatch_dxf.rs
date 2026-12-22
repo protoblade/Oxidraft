@@ -3,7 +3,8 @@
 //! handles and owners) for HATCH data.
 
 use oxidraft_geom::{EPSILON, Point, spline::Spline};
-use oxidraft_model::{Color, Geometry, HatchPattern, Lineweight, Vertex, hatch::GradientKind, linetype};
+use oxidraft_model::hatch::{CustomPattern, GradientKind, PatternDef, PatternKind, PatternLine};
+use oxidraft_model::{Color, Geometry, HatchPattern, Lineweight, Vertex, linetype};
 
 use crate::{color_from_raw, eol, linetype_from_dxf, lineweight_from_dxf};
 
@@ -352,10 +353,9 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
         return None;
     }
     let (mut scale, mut angle) = (1.0, 0.0);
-    // The first pattern line's base point: where the pattern starts. And
-    // its angle, and the way to the next one.
-    let mut origin: Option<Point> = None;
-    let (mut line_angle, mut to_next): (Option<f64>, Option<Point>) = (None, None);
+    // The pattern's lines as they lie in the drawing.
+    let (mut kind, mut double) = (1, false);
+    let mut lines: Vec<PatternLine> = Vec::new();
     let (mut gradient, mut gradient_angle, mut colors, mut gradient_name) = (false, 0.0, Vec::new(), "LINEAR");
     while let Some(code) = c.peek() {
         match code {
@@ -365,15 +365,9 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
             460 => gradient_angle = c.num(460).unwrap_or(0.0).to_degrees(),
             63 => colors.extend(c.int(63).map(|i| i.clamp(1, 255) as u8)),
             470 => gradient_name = c.take(470).unwrap_or("LINEAR"),
-            43 if origin.is_none() => {
-                let x = c.num(43).unwrap_or(0.0);
-                origin = Some(Point::new(x, c.num(44).unwrap_or(0.0)));
-            }
-            53 if line_angle.is_none() => line_angle = Some(c.num(53).unwrap_or(0.0)),
-            45 if to_next.is_none() => {
-                let x = c.num(45).unwrap_or(0.0);
-                to_next = Some(Point::new(x, c.num(46).unwrap_or(0.0)));
-            }
+            76 => kind = c.int(76).unwrap_or(1),
+            77 => double = c.int(77) == Some(1),
+            53 => lines.push(pattern_line(c)),
             _ => c.at += 1,
         }
     }
@@ -383,19 +377,65 @@ fn hatch_geometry(c: &mut Cursor, name: &str, solid: bool) -> Option<Geometry> {
         let pattern = HatchPattern::Gradient { kind, from, to };
         return Some(Geometry::Hatch { origin: Default::default(), loops, pattern, scale: 1.0, angle: gradient_angle });
     }
-    // Patterns Oxidraft doesn't have show as ANSI31 at their scale and angle.
-    let pattern = if solid { HatchPattern::Solid } else { HatchPattern::from_name(name).unwrap_or_default() };
-    let origin = origin.unwrap_or_default();
-    let mut scale = if scale > 0.0 { scale } else { 1.0 };
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    if solid {
+        return Some(Geometry::Hatch { origin: Default::default(), loops, pattern: HatchPattern::Solid, scale, angle });
+    }
+    // Where the pattern starts: its first line's base point.
+    let origin = lines.first().map_or(Point::ORIGIN, |l| l.base);
+    let kind = match kind {
+        0 => PatternKind::User { double },
+        1 => PatternKind::Predefined,
+        _ => PatternKind::Custom,
+    };
+    let (pattern, scale) = pattern_of(name, kind, lines, (origin, scale, angle));
+    Some(Geometry::Hatch { origin, loops, pattern, scale, angle })
+}
+
+/// One line of a pattern's definition, as it lies in the drawing.
+fn pattern_line(c: &mut Cursor) -> PatternLine {
+    let angle = c.num(53).unwrap_or(0.0);
+    let mut pair = |x: i32| {
+        let at = c.num(x).unwrap_or(0.0);
+        Point::new(at, c.num(x + 1).unwrap_or(0.0))
+    };
+    let (base, offset) = (pair(43), pair(45));
+    let mut dashes = Vec::new();
+    for _ in 0..c.int(79).unwrap_or(0) {
+        dashes.extend(c.num(49));
+    }
+    PatternLine { angle, base, offset, dashes }
+}
+
+/// The pattern called `name` whose `lines` lie so in the drawing, and its
+/// scale, in a hatch from `origin` at `scale` and `angle`: one Oxidraft
+/// has, if it draws the same, or the drawing's own.
+fn pattern_of(
+    name: &str,
+    kind: PatternKind,
+    lines: Vec<PatternLine>,
+    (origin, scale, angle): (Point, f64, f64),
+) -> (HatchPattern, f64) {
+    let across = |l: &PatternLine| Point::ORIGIN.polar(1.0, l.angle).cross(l.offset);
+    if lines.is_empty() || lines.iter().any(|l| across(l).abs() < 1e-12) {
+        // Nothing to draw it by: patterns not known show as ANSI31.
+        return (HatchPattern::from_name(name).unwrap_or_default(), scale);
+    }
+    let lines: Vec<PatternLine> = lines
+        .iter()
+        .map(|l| PatternLine {
+            angle: l.angle - angle,
+            base: (l.base - origin).rotated_about(Point::ORIGIN, -angle) * (1.0 / scale),
+            offset: Point::new(l.offset.dot(Point::ORIGIN.polar(1.0, l.angle)), across(l)) * (1.0 / scale),
+            dashes: l.dashes.iter().map(|d| d / scale).collect(),
+        })
+        .collect();
     // The lines are as far apart as they say, whatever the scale does: it
     // may be of another pattern of that name, or left at 1.
-    if let (Some(a), Some(to_next), Some(&(_, spacing))) = (line_angle, to_next, pattern.families().first()) {
-        let lines = to_next.cross(Point::ORIGIN.polar(1.0, a)).abs() / spacing;
-        if lines > 1e-9 && (lines / scale - 1.0).abs() > 1e-6 {
-            scale = lines;
-        }
+    if let Some((pattern, apart)) = HatchPattern::matching(name, &lines) {
+        return (pattern, if (apart - 1.0).abs() > 1e-6 { apart * scale } else { scale });
     }
-    Some(Geometry::Hatch { origin, loops, pattern, scale, angle })
+    (HatchPattern::Custom(CustomPattern::new(PatternDef { name: name.into(), kind, lines })), scale)
 }
 
 /// Every HATCH in a text DXF file.
@@ -518,23 +558,33 @@ pub(crate) fn hatch_data(g: &Geometry) -> Vec<(i32, String)> {
         }
         out.push((97, "0".into()));
     }
-    out.extend([(75, "0".into()), (76, "1".into())]);
+    let (kind, double) = match pattern {
+        HatchPattern::Custom(p) => match p.kind {
+            PatternKind::User { double } => (0, double),
+            PatternKind::Predefined => (1, false),
+            PatternKind::Custom => (2, false),
+        },
+        _ => (1, false),
+    };
+    out.extend([(75, "0".into()), (76, kind.to_string())]);
     if !solid {
-        out.extend([(52, num(*angle)), (41, num(*scale)), (77, "0".into())]);
-        let families = pattern.families();
-        out.push((78, families.len().to_string()));
-        for &(family_angle, spacing) in families {
-            let a = family_angle + angle;
-            // The offset between lines, perpendicular to them.
-            let offset = Point::ORIGIN.polar(spacing * scale, a + 90.0);
+        out.extend([(52, num(*angle)), (41, num(*scale)), (77, i32::from(double).to_string())]);
+        let lines = pattern.lines();
+        out.push((78, lines.len().to_string()));
+        for l in lines.iter() {
+            let a = l.angle + angle;
+            let base = *origin + (l.base * *scale).rotated_about(Point::ORIGIN, *angle);
+            // From one line to the next.
+            let offset = (l.offset * *scale).rotated_about(Point::ORIGIN, a);
             out.extend([
                 (53, num(a)),
-                (43, num(origin.x)),
-                (44, num(origin.y)),
+                (43, num(base.x)),
+                (44, num(base.y)),
                 (45, num(offset.x)),
                 (46, num(offset.y)),
-                (79, "0".into()),
+                (79, l.dashes.len().to_string()),
             ]);
+            out.extend(l.dashes.iter().map(|d| (49, num(d * scale))));
         }
     }
     out.push((98, "0".into()));
@@ -734,16 +784,86 @@ mod tests {
         let lines = |turn: f64, dx: f64, dy: f64| {
             format!("52\n{turn}\n41\n1\n77\n0\n78\n1\n53\n{}\n43\n0\n44\n0\n45\n{dx}\n46\n{dy}\n79\n0\n", turn + 45.0)
         };
-        // Lines 25.4 apart at a scale of 1, turned a right angle; in a
-        // pattern Oxidraft doesn't have too.
+        // Lines 25.4 apart at a scale of 1, turned a right angle.
         let side = 25.4 / 2f64.sqrt();
-        for name in ["ANSI31", "CONCRETE"] {
-            let got = scale(name, &lines(90.0, -side, -side));
-            assert!((got - 8.0).abs() < 1e-9, "{name}: {got}");
-        }
+        let got = scale("ANSI31", &lines(90.0, -side, -side));
+        assert!((got - 8.0).abs() < 1e-9, "{got}");
         // As far apart as the scale makes them: it stays as it is.
         let side = 3.175 / 2f64.sqrt();
         assert_eq!(scale("ANSI31", &lines(0.0, -side, side)), 1.0);
         assert_eq!(scale("ANSI31", "52\n0\n41\n2.5\n77\n0\n78\n0\n"), 2.5);
+    }
+
+    #[test]
+    fn a_pattern_oxidraft_lacks_is_drawn_and_kept_by_its_lines() {
+        let square = vec![
+            line_edge((0.0, 0.0), (96.0, 0.0)),
+            line_edge((96.0, 0.0), (96.0, 96.0)),
+            line_edge((96.0, 96.0), (0.0, 96.0)),
+            line_edge((0.0, 96.0), (0.0, 0.0)),
+        ];
+        // The first two lines of AutoCAD's AR-PARQ1 as it writes them, then
+        // turned 30°, twice the size and from (1, 2), as another's.
+        let straight = "76\n1\n52\n0\n41\n1\n77\n0\n78\n2\n\
+53\n90\n43\n0\n44\n0\n45\n-12\n46\n12\n79\n2\n49\n12\n49\n-12\n\
+53\n90\n43\n2\n44\n0\n45\n-12\n46\n12\n79\n2\n49\n12\n49\n-12\n";
+        let turn = |x: f64, y: f64| Point::new(x, y).rotated_about(Point::ORIGIN, 30.0) * 2.0;
+        let (step, second) = (turn(-12.0, 12.0), Point::new(1.0, 2.0) + turn(2.0, 0.0));
+        let turned = format!(
+            "76\n2\n52\n30\n41\n2\n77\n0\n78\n2\n\
+53\n120\n43\n1\n44\n2\n45\n{x}\n46\n{y}\n79\n2\n49\n24\n49\n-24\n\
+53\n120\n43\n{}\n44\n{}\n45\n{x}\n46\n{y}\n79\n2\n49\n24\n49\n-24\n",
+            second.x,
+            second.y,
+            x = step.x,
+            y = step.y
+        );
+        for (name, after, kind) in
+            [("AR-PARQ1", straight, PatternKind::Predefined), ("Паркет", turned.as_str(), PatternKind::Custom)]
+        {
+            let g = hatch_of(name, std::slice::from_ref(&square), after);
+            let Geometry::Hatch { pattern: HatchPattern::Custom(p), scale, origin, angle, .. } = &g else {
+                panic!("{name}: {g:?}")
+            };
+            assert_eq!((p.name.as_str(), p.kind, p.lines.len()), (name, kind, 2));
+            assert!(p.lines[1].base.approx_eq(Point::new(2.0, 0.0)), "{:?}", p.lines[1]);
+            assert!(p.lines[0].offset.approx_eq(Point::new(12.0, 12.0)), "{:?}", p.lines[0]);
+            let polys = oxidraft_model::hatch::polygons(&[[(0.0, 0.0), (96.0, 0.0), (96.0, 96.0), (0.0, 96.0)]
+                .map(|(x, y)| Vertex::at(Point::new(x, y)))
+                .to_vec()]);
+            let drawn = oxidraft_model::hatch::pattern_lines(
+                &polys,
+                HatchPattern::Custom(*p),
+                *scale,
+                *angle,
+                *origin,
+                None,
+                1000,
+            );
+            let drawn = drawn.unwrap();
+            let long = 12.0 * scale;
+            assert!(drawn.iter().all(|(a, b)| a.distance(*b) < long + 1e-9), "{name}: dashes, not whole lines");
+            let has = |x: f64, y: f64| {
+                let at = |x: f64, y: f64| *origin + Point::new(x, y).rotated_about(Point::ORIGIN, *angle) * *scale;
+                let (from, to) = (at(x, y), at(x, y + 12.0));
+                drawn
+                    .iter()
+                    .any(|(a, b)| (a.approx_eq(from) && b.approx_eq(to)) || (a.approx_eq(to) && b.approx_eq(from)))
+            };
+            // A board, the next one of the row, and the next row's.
+            assert!(has(36.0, 12.0) && has(38.0, 12.0) && !has(36.0, 0.0), "{name}: {drawn:?}");
+            // Written and read again, it's the same pattern.
+            let written = hatch_data(&g);
+            let pairs: Vec<(i32, &str)> = written.iter().map(|(c, v)| (*c, v.as_str())).collect();
+            let back = hatch_geometry(&mut Cursor { pairs: &pairs, at: 0 }, name, false).unwrap();
+            let Geometry::Hatch { pattern, scale: s, angle: a, origin: o, .. } = back else { panic!() };
+            assert_eq!((pattern, s, a), (HatchPattern::Custom(*p), *scale, *angle));
+            assert!(o.approx_eq(*origin));
+        }
+        // A user's own crossed lines stay double.
+        let user = "76\n0\n52\n0\n41\n5\n77\n1\n78\n2\n53\n0\n43\n0\n44\n0\n45\n0\n46\n5\n79\n0\n\
+53\n90\n43\n0\n44\n0\n45\n-5\n46\n0\n79\n0\n";
+        let written = hatch_data(&hatch_of("_USER", std::slice::from_ref(&square), user));
+        assert!(written.contains(&(76, "0".into())) && written.contains(&(77, "1".into())), "{written:?}");
     }
 }

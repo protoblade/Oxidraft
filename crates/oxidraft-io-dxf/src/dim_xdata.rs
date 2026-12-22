@@ -6,10 +6,12 @@
 //! jog and inspection data (OXIDRAFT_DIM). AutoCAD's inspection data
 //! (ACAD_DSTYLE_DIMINSPECT) is read too, and wins over Oxidraft's.
 
+use std::collections::HashMap;
+
 use dxf::{XData, XDataItem};
 use oxidraft_geom::Point;
-use oxidraft_model::Geometry;
 use oxidraft_model::annotation::{DimExtra, Inspection, InspectionShape, leader_style};
+use oxidraft_model::{DimArrow, Geometry};
 
 use crate::dimstyle_dxf;
 
@@ -47,6 +49,14 @@ pub(crate) fn xdata(g: &Geometry) -> Vec<XData> {
     for (code, v) in g.own_dim_style().iter().flat_map(dimstyle_dxf::values) {
         let value = if dimstyle_dxf::is_int(code) { XDataItem::Integer(v as i16) } else { XDataItem::Real(v) };
         vars.extend([XDataItem::Integer(code), value]);
+    }
+    if let Some(own) = g.own_dim_style() {
+        let post = own.post.unwrap_or_default().to_string();
+        vars.extend([XDataItem::Integer(dimstyle_dxf::DIMPOST), XDataItem::Str(post)]);
+        for (code, arrow) in dimstyle_dxf::arrows(&own) {
+            let block = dxf::Handle(dimstyle_dxf::stand_in(arrow));
+            vars.extend([XDataItem::Integer(code), XDataItem::Handle(block)]);
+        }
     }
     if !vars.is_empty() {
         let items = vec![XDataItem::Str("DSTYLE".into()), XDataItem::ControlGroup(vars)];
@@ -88,17 +98,80 @@ pub(crate) fn xdata(g: &Geometry) -> Vec<XData> {
     out
 }
 
-/// The variables a dimension or leader overrides, by their codes.
+/// The variables a dimension or leader overrides, by their codes. A null
+/// handle, which is the closed filled arrowhead's, may be left out (acadrust
+/// does): it's one again.
 fn overridden(x_data: &[XData]) -> impl Iterator<Item = (i16, &XDataItem)> {
+    const NULL: &XDataItem = &XDataItem::Handle(dxf::Handle(0));
     let groups = x_data.iter().filter(|x| x.application_name == "ACAD").flat_map(|x| &x.items);
     let vars = groups.filter_map(|i| match i {
         XDataItem::ControlGroup(v) => Some(v),
         _ => None,
     });
-    vars.flat_map(|v| v.chunks(2)).filter_map(|pair| match pair {
-        [XDataItem::Integer(code), value] => Some((*code, value)),
-        _ => None,
+    vars.flat_map(|v| {
+        let mut items = v.iter().peekable();
+        std::iter::from_fn(move || {
+            loop {
+                let XDataItem::Integer(code) = items.next()? else { continue };
+                let left_out = dimstyle_dxf::is_block(*code) && !matches!(items.peek(), Some(XDataItem::Handle(_)));
+                return Some((*code, if left_out { NULL } else { items.next()? }));
+            }
+        })
     })
+}
+
+/// Puts the null handles acadrust leaves out of a DXF's overrides back:
+/// a variable's code has to have its value after it.
+pub fn with_null_arrowheads(dxf: Vec<u8>) -> Vec<u8> {
+    let lines: Vec<&[u8]> = dxf.split_inclusive(|b| *b == b'\n').collect();
+    let mut out = Vec::new();
+    // Up to where it's copied, and whether a variable's code or value is
+    // next, once inside the overrides.
+    let (mut copied, mut at, mut inside, mut is_value) = (0, 0, false, false);
+    for (i, pair) in lines.as_chunks::<2>().0.iter().enumerate() {
+        let (code, value) = (pair[0].trim_ascii(), pair[1].trim_ascii());
+        match code {
+            b"1000" if value == b"DSTYLE" => (inside, is_value) = (true, false),
+            b"1002" if value == b"}" => inside = false,
+            b"1002" => {}
+            _ if !code.starts_with(b"10") || code.len() != 4 => inside = false,
+            b"1070" if inside && !is_value => {
+                let code = std::str::from_utf8(value).ok().and_then(|v| v.parse().ok());
+                let next = lines.get(i * 2 + 2).map(|l| l.trim_ascii());
+                is_value = true;
+                if code.is_some_and(dimstyle_dxf::is_block) && next != Some(b"1005") {
+                    let to = at + pair[0].len() + pair[1].len();
+                    out.extend_from_slice(&dxf[copied..to]);
+                    let end: &[u8] = if pair[0].ends_with(b"\r\n") { b"\r\n" } else { b"\n" };
+                    out.extend_from_slice(&[b"1005", end, b"0", end].concat());
+                    (copied, is_value) = (to, false);
+                }
+            }
+            _ => is_value = false,
+        }
+        at += pair[0].len() + pair[1].len();
+    }
+    if out.is_empty() {
+        return dxf;
+    }
+    out.extend_from_slice(&dxf[copied..]);
+    out
+}
+
+/// Puts what a dimension overrides into the style it names; `blocks` are
+/// the block records' names, by handle.
+pub(crate) fn override_style(style: &mut dimstyle_dxf::Style, x_data: &[XData], blocks: &HashMap<u64, String>) {
+    style.set_all(&overrides(x_data));
+    for (code, value) in overridden(x_data) {
+        match value {
+            XDataItem::Str(post) if code == dimstyle_dxf::DIMPOST => style.set_post(post),
+            XDataItem::Handle(h) => {
+                let arrow = blocks.get(&h.0).map(|b| DimArrow::from_block_name(b)).unwrap_or_default();
+                style.set_arrow(code, arrow);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Those that are numbers.

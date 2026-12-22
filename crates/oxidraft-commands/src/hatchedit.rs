@@ -190,9 +190,7 @@ impl Command for HatchEdit {
             (Stage::Option, Input::Keyword(k)) => return self.option(k, ctx),
             (Stage::Option, Input::Enter) => self.stage = Stage::Pattern,
             (Stage::Pattern, Input::Text(t)) if t.trim() == "?" => {
-                let gradients = oxidraft_model::hatch::GradientKind::ALL.map(|k| k.name());
-                let names: Vec<&str> = HatchPattern::ALL.iter().map(|p| p.name()).chain(gradients).collect();
-                ctx.messages.push(format!("Patterns: {}", names.join(", ")));
+                ctx.messages.push(format!("Patterns: {}", HatchPattern::names().join(", ")));
             }
             (Stage::Pattern, Input::Text(t)) => {
                 self.pattern = HatchPattern::from_name(t.trim())

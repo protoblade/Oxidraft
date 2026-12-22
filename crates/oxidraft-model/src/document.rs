@@ -1788,12 +1788,12 @@ impl Document {
         depth: usize,
         out: &mut Vec<Styled>,
     ) {
-        let primitives = || crate::annotation::with_dim_style(self.dim_style, || g.primitives());
+        let primitives = || crate::annotation::with_dim_style(self.dim_style, || g.colored_primitives());
         if let Some(mut parts) = crate::annotation::with_leader_style(self.leader_style, primitives) {
-            parts.extend(self.leader_inserts(g));
-            parts.extend(self.table_inserts(g));
-            for part in &parts {
-                self.expand_into(part, layer, style, by_block, depth + 1, out);
+            let inserts = self.leader_inserts(g).into_iter().chain(self.table_inserts(g));
+            parts.extend(inserts.map(|g| (g, Color::ByBlock)));
+            for (part, color) in &parts {
+                self.expand_into(part, layer, part_style(style, *color), by_block, depth + 1, out);
             }
             return;
         }
@@ -1837,11 +1837,11 @@ impl Document {
                     let inner = (be.color, be.linetype.as_str(), be.lineweight);
                     // A dimension keeps saying what it measures in the block,
                     // whatever size the reference shows it at.
-                    let drawn = || crate::annotation::with_dim_style(self.dim_style, || geometry.primitives());
-                    let parts = geometry.dim_scale().and_then(|_| drawn()).unwrap_or_else(|| vec![geometry.clone()]);
-                    for part in parts {
+                    let drawn = || crate::annotation::with_dim_style(self.dim_style, || geometry.colored_primitives());
+                    let parts = geometry.dim_scale().and_then(|_| drawn());
+                    for (part, color) in parts.unwrap_or_else(|| vec![(geometry.clone(), Color::ByBlock)]) {
                         let placed = placement.place(def.base, &part);
-                        self.expand_into(&placed, inner_layer, inner, &own, depth + 1, out);
+                        self.expand_into(&placed, inner_layer, part_style(inner, color), &own, depth + 1, out);
                     }
                 }
             }
@@ -2782,6 +2782,12 @@ impl Document {
             }
         }
     }
+}
+
+/// An object's color, linetype and lineweight for a part of it that may
+/// have a color of its own.
+fn part_style(whole: (Color, &str, Lineweight), color: Color) -> (Color, &str, Lineweight) {
+    if color == Color::ByBlock { whole } else { (color, whole.1, whole.2) }
 }
 
 #[cfg(test)]

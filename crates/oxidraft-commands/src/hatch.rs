@@ -123,9 +123,7 @@ impl Command for Hatch {
                 }
             }
             (Stage::Pattern, Input::Text(t)) if t == "?" => {
-                let gradients = oxidraft_model::hatch::GradientKind::ALL.map(|k| k.name());
-                let names: Vec<&str> = HatchPattern::ALL.iter().map(|p| p.name()).chain(gradients).collect();
-                ctx.messages.push(format!("Patterns: {}", names.join(", ")));
+                ctx.messages.push(format!("Patterns: {}", HatchPattern::names().join(", ")));
             }
             (Stage::Pattern, Input::Text(t)) => {
                 self.pattern =

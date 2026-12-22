@@ -2,12 +2,15 @@
 //! dimensions and leaders break down into lines, arrowheads and text.
 
 use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use oxidraft_geom::{
     Aabb, EPSILON, Point, Segment,
     curve::{ArcSeg, Seg, carrier_points},
 };
 
+use crate::dim_arrow::DimArrow;
+use crate::dim_picture::DimPicture;
 use crate::entity::{Geometry, Vertex};
 use crate::hatch::HatchPattern;
 
@@ -731,6 +734,45 @@ pub struct DimStyle {
     pub separator: char,
     /// Dimensions made in it are annotative.
     pub annotative: bool,
+    /// DIMBLK1 and DIMBLK2 (or DIMBLK for both): the arrowhead at each end.
+    pub arrows: [DimArrow; 2],
+    /// DIMSE1 and DIMSE2: without that extension line.
+    pub no_ext: [bool; 2],
+    /// DIMSD1 and DIMSD2: without that half of the dimension line, and its
+    /// arrowhead.
+    pub no_line: [bool; 2],
+    /// DIMTAD.
+    pub place: TextPlace,
+    /// DIMTIH: the text always lies level, whichever way the line runs.
+    pub level: bool,
+    /// DIMPOST: what goes around the value (`<>`), or after it (see [`affix`]).
+    pub post: Option<&'static str>,
+}
+
+/// Where a dimension's text is (DIMTAD).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextPlace {
+    /// In the dimension line, which is broken around it.
+    Centered,
+    #[default]
+    Above,
+    Below,
+}
+
+/// A DIMPOST, kept once for as long as Oxidraft runs: styles are copied
+/// about, and few differ in it. `None` for one that adds nothing.
+pub fn affix(post: &str) -> Option<&'static str> {
+    static KNOWN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    if post.is_empty() || post == "<>" || post == "." {
+        return None;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(same) = known.iter().find(|k| **k == post) {
+        return Some(same);
+    }
+    let new: &'static str = Box::leak(post.into());
+    known.push(new);
+    Some(new)
 }
 
 /// Which zeros a number is shown without.
@@ -756,6 +798,12 @@ pub const DEFAULT_DIM_STYLE: DimStyle = DimStyle {
     angle_zeros: DropZeros { leading: false, trailing: false },
     separator: '.',
     annotative: false,
+    arrows: [DimArrow::ClosedFilled; 2],
+    no_ext: [false; 2],
+    no_line: [false; 2],
+    place: TextPlace::Above,
+    level: false,
+    post: None,
 };
 
 impl Default for DimStyle {
@@ -825,7 +873,19 @@ pub fn measurement(p1: Point, p2: Point, rotation: f64, aligned: bool) -> f64 {
 /// The displayed text: an override with `<>` standing for the measurement,
 /// as in AutoCAD, or the measurement itself.
 pub fn dimension_text(text: Option<&str>, measured: f64) -> String {
-    override_text(text, format_measurement(measured))
+    override_text(text, dressed("", measured))
+}
+
+/// A length as a dimension shows it, in what DIMPOST puts around it: a
+/// prefix there replaces the dimension's own (R, Ø).
+fn dressed(prefix: &str, v: f64) -> String {
+    let value = format_measurement(v);
+    let Some(post) = dim_style().post.map(decode_control_codes) else { return format!("{prefix}{value}") };
+    match post.split_once("<>") {
+        Some(("", after)) => format!("{prefix}{value}{after}"),
+        Some((before, after)) => format!("{before}{value}{after}"),
+        None => format!("{prefix}{value}{post}"),
+    }
 }
 
 /// A closed filled arrowhead with its tip at `tip`, pointing against `into`
@@ -885,54 +945,161 @@ pub fn dimension_primitives(
     };
     let (d1, d2) = (meet(p1), meet(p2));
     let mut out = Vec::new();
-    for (p, d) in [(p1, d1), (p2, d2)] {
-        let v = d - p;
-        let len = v.length();
-        if len > s.ext_offset * scale {
-            let v = v * (1.0 / len);
-            out.push(Geometry::Line { start: p + v * (s.ext_offset * scale), end: d + v * (s.ext_beyond * scale) });
+    // As AutoCAD has them: from the offset to past the dimension line, even
+    // when the measured point is nearer to it than that, or on it (then to
+    // the side the other's on).
+    let across = |p: Point, d: Point| Some(d - p).filter(|v| v.length() > 1e-9 * d1.distance(d2).max(scale));
+    let side = across(p1, d1).or(across(p2, d2)).unwrap_or(Point::ORIGIN.polar(1.0, r + 90.0));
+    for ((p, d), without) in [(p1, d1), (p2, d2)].into_iter().zip(s.no_ext) {
+        let v = across(p, d).unwrap_or(side);
+        let v = v * (1.0 / v.length());
+        let (start, end) = (p + v * (s.ext_offset * scale), d + v * (s.ext_beyond * scale));
+        if !without && start.distance(end) > 1e-9 * scale {
+            out.push(Geometry::Line { start, end });
         }
     }
     // Text moved along the line (DIMTEDIT) takes the line with it past an end.
     let text_mid = extra.text_at.map_or(d1.midpoint(d2), |t| d1 + u * (t - d1).dot(u));
     let along = |p: Point| (p - d1).dot(u);
     let (lo, hi) = (along(d1).min(along(d2)).min(along(text_mid)), along(d1).max(along(d2)).max(along(text_mid)));
-    match extra.jog.map(|j| d1 + u * (j - d1).dot(u)).filter(|j| along(*j) > lo && along(*j) < hi) {
-        // A zigzag across the line where it's jogged.
-        Some(j) => {
-            let (w, n) = (s.text_height * scale * 0.75, Point::ORIGIN.polar(s.text_height * scale * 0.75, r + 90.0));
-            let zig = [j - u * w, j - u * (w * 0.3) + n, j + u * (w * 0.3) - n, j + u * w];
-            out.push(Geometry::Line { start: d1 + u * lo, end: zig[0] });
-            for k in 0..3 {
-                out.push(Geometry::Line { start: zig[k], end: zig[k + 1] });
-            }
-            out.push(Geometry::Line { start: zig[3], end: d1 + u * hi });
+    let content = dimension_text(text, measurement(p1, p2, rotation, aligned));
+    let value = LineText::new(&content, r, extra.text_angle, scale);
+    let (len, size) = (d1.distance(d2), s.arrow_size * scale);
+    let w = if len > EPSILON { (d2 - d1) * (1.0 / len) } else { u };
+    // Arrowheads that don't fit between the extension lines go outside
+    // them, and so they do where the text doesn't fit; not where it was put
+    // by hand.
+    let any = |a: [DimArrow; 2]| a.iter().any(|a| *a != DimArrow::None) && size > 0.0;
+    let room = if extra.text_at.is_some() { 0.0 } else { 2.0 * value.reach };
+    let heads = 2.0 * size;
+    let needed = if value.breaks { heads + room } else { heads.max(room) };
+    let outside = any(s.arrows) && needed > len * (1.0 + 1e-9);
+    // The dimension line, from end to end or on either side of a jog, less
+    // what the arrowheads and the text take up and what isn't wanted.
+    let jog = extra.jog.map(along).filter(|j| *j > lo && *j < hi);
+    let jag = s.text_height * scale * 0.75;
+    let mut runs = match jog {
+        Some(j) => vec![(lo, j - jag), (j + jag, hi)],
+        None => vec![(lo, hi)],
+    };
+    let at_text = along(text_mid);
+    if value.breaks {
+        cut_out(&mut runs, (at_text - value.reach, at_text + value.reach));
+    }
+    for (i, d) in [d1, d2].into_iter().enumerate() {
+        let (at, first) = (along(d), along(d) <= along([d2, d1][i]));
+        if s.no_line[i] {
+            cut_out(&mut runs, if first { (f64::NEG_INFINITY, at_text) } else { (at_text, f64::INFINITY) });
+        } else if !outside && len > EPSILON {
+            let covered = s.arrows[i].covers() * size;
+            cut_out(&mut runs, if first { (at, at + covered) } else { (at - covered, at) });
         }
-        None => out.push(Geometry::Line { start: d1 + u * lo, end: d1 + u * hi }),
+    }
+    let line_at = |t: f64| d1 + u * t;
+    out.extend(runs.iter().map(|(a, b)| Geometry::Line { start: line_at(*a), end: line_at(*b) }));
+    if let Some(j) = jog.filter(|_| s.no_line != [true; 2]) {
+        // A zigzag across the line where it's jogged.
+        let (j, n) = (line_at(j), Point::ORIGIN.polar(jag, r + 90.0));
+        let zig = [j - u * jag, j - u * (jag * 0.3) + n, j + u * (jag * 0.3) - n, j + u * jag];
+        out.extend(zig.windows(2).map(|z| Geometry::Line { start: z[0], end: z[1] }));
+    }
+    if outside {
+        // The line's ends stick out as far as the arrowheads and as much again.
+        for (i, (d, away)) in [(d1, -w), (d2, w)].into_iter().enumerate() {
+            let from = if s.arrows[i].is_across() { 0.0 } else { size };
+            if !s.no_line[i] && s.arrows[i] != DimArrow::None {
+                out.push(Geometry::Line { start: d + away * from, end: d + away * (from + size) });
+            }
+        }
     }
     let mut out = cut_breaks(out, &extra.breaks);
-    let len = d1.distance(d2);
-    if len > EPSILON {
-        let w = (d2 - d1) * (1.0 / len);
-        out.push(arrowhead(d1, w, s.arrow_size * scale));
-        out.push(arrowhead(d2, -w, s.arrow_size * scale));
+    if len > EPSILON && size > 0.0 {
+        for (i, (d, into)) in [(d1, w), (d2, -w)].into_iter().enumerate().filter(|(i, _)| !s.no_line[*i]) {
+            out.extend(s.arrows[i].parts(d, if outside { -into } else { into }, size));
+        }
     }
-    let angle = extra.text_angle.unwrap_or_else(|| readable(r));
-    let up = Point::ORIGIN.polar(1.0, readable(r) + 90.0);
-    let value = Geometry::Text {
-        look: Default::default(),
-        position: text_mid + up * (s.gap * scale),
-        height: s.text_height * scale,
-        rotation: angle,
-        width: 0.0,
-        attach: Attach::BottomCenter,
-        content: dimension_text(text, measurement(p1, p2, rotation, aligned)),
-    };
-    if let Some(i) = &extra.inspection {
-        out.extend(inspection_frame(&value, i, s.gap * scale));
+    let texts = value.placed(text_mid);
+    if let (Some(i), Some(value)) = (&extra.inspection, texts.first()) {
+        out.extend(inspection_frame(value, i, s.gap * scale));
     }
-    out.push(value);
+    out.extend(texts);
     out
+}
+
+/// Cuts `gone` out of stretches of a line.
+fn cut_out(runs: &mut Vec<(f64, f64)>, gone: (f64, f64)) {
+    if gone.1 > gone.0 {
+        let parts = runs.iter().flat_map(|&(a, b)| [(a, b.min(gone.0)), (a.max(gone.1), b)]);
+        *runs = parts.filter(|(a, b)| b > a).collect();
+    }
+}
+
+/// A dimension's text where it goes with its line.
+struct LineText {
+    /// What's above the line (or in it), and what's below: `\X` parts them.
+    above: String,
+    below: Option<String>,
+    height: f64,
+    angle: f64,
+    /// Across the line, the way the text's up is.
+    up: Point,
+    gap: f64,
+    place: TextPlace,
+    /// The line stops at it.
+    breaks: bool,
+    /// How much of the line it needs on either side of its middle, with the
+    /// gap to the line.
+    reach: f64,
+}
+
+impl LineText {
+    /// `content` along a line running at `line` degrees, at an `angle` of
+    /// its own if it has one.
+    fn new(content: &str, line: f64, angle: Option<f64>, scale: f64) -> Self {
+        let s = &dim_style();
+        let along = readable(line);
+        // Level text only goes over a level line, else in it.
+        let level = s.level && angle.is_none() && along.abs() > 1e-6;
+        let place = if level { TextPlace::Centered } else { s.place };
+        let (above, below) = match content.split_once("\\X") {
+            Some((above, below)) => (above.trim_end().to_string(), Some(below.trim_start().to_string())),
+            None => (content.to_string(), None),
+        };
+        let (height, gap) = (s.text_height * scale, s.gap * scale);
+        let angle = if level { 0.0 } else { angle.unwrap_or(along) };
+        let turned = (angle - line).to_radians();
+        let half = |t: &str| {
+            let (w, h) = text_extent_in(t, height, 0.0, &TextLook::default().style);
+            (w * turned.cos().abs() + h * turned.sin().abs()) / 2.0
+        };
+        let reach = below.iter().map(|b| half(b)).fold(half(&above), f64::max) + gap;
+        let breaks = place == TextPlace::Centered && below.is_none();
+        Self { above, below, height, angle, up: Point::ORIGIN.polar(1.0, along + 90.0), gap, place, breaks, reach }
+    }
+
+    /// The text (or both, parted by the line) with `mid` in its middle.
+    fn placed(&self, mid: Point) -> Vec<Geometry> {
+        let text = |content: &str, place: TextPlace| {
+            let (attach, off) = match place {
+                TextPlace::Centered => (Attach::MiddleCenter, 0.0),
+                TextPlace::Above => (Attach::BottomCenter, self.gap),
+                TextPlace::Below => (Attach::TopCenter, -self.gap),
+            };
+            Geometry::Text {
+                look: Default::default(),
+                position: mid + self.up * off,
+                height: self.height,
+                rotation: self.angle,
+                width: 0.0,
+                attach,
+                content: content.to_string(),
+            }
+        };
+        match &self.below {
+            Some(below) => vec![text(&self.above, TextPlace::Above), text(below, TextPlace::Below)],
+            None => vec![text(&self.above, self.place)],
+        }
+    }
 }
 
 /// DIMINSPECT's shape around a dimension's text.
@@ -953,10 +1120,17 @@ pub struct Inspection {
     pub rate: String,
 }
 
-/// The frame, label and rate around a dimension's `value` text (bottom
-/// centered), `gap` clear of it.
+/// The frame, label and rate around a dimension's `value` text (centered),
+/// `gap` clear of it.
 fn inspection_frame(value: &Geometry, i: &Inspection, gap: f64) -> Vec<Geometry> {
-    let Geometry::Text { position, height, rotation, content, .. } = value else { return Vec::new() };
+    let Geometry::Text { position, height, rotation, content, attach, .. } = value else { return Vec::new() };
+    // The middle of its bottom.
+    let down = match attach {
+        Attach::MiddleCenter => height / 2.0,
+        Attach::TopCenter => *height,
+        _ => 0.0,
+    };
+    let position = &(*position + Point::ORIGIN.polar(down, rotation - 90.0));
     let width = |s: &str| {
         let [a, b, ..] = text_box(Point::ORIGIN, *height, 0.0, 0.0, Attach::BottomLeft, s, &TextLook::default());
         a.distance(b)
@@ -1030,13 +1204,11 @@ pub struct DimExtra {
     pub style: Option<DimStyle>,
     /// Inspection data around its text (DIMINSPECT).
     pub inspection: Option<Inspection>,
+    /// How the file it's from shows it.
+    pub picture: Option<Arc<DimPicture>>,
 }
 
 impl DimExtra {
-    pub fn is_plain(&self) -> bool {
-        *self == DimExtra::default()
-    }
-
     /// The same, with its points moved by `f` and angles turned by `turn`.
     pub fn mapped(&self, f: &dyn Fn(Point) -> Point, turn: &dyn Fn(f64) -> f64) -> DimExtra {
         DimExtra {
@@ -1047,6 +1219,7 @@ impl DimExtra {
             jog: self.jog.map(f),
             style: self.style,
             inspection: self.inspection.clone(),
+            picture: self.picture.clone(),
         }
     }
 }
@@ -1266,7 +1439,7 @@ pub const BASELINE_SPACING: f64 = 3.75;
 /// The value a radius or diameter dimension shows, with its R or Ø prefix.
 pub fn radial_value(center: Point, point: Point, diameter: bool) -> String {
     let r = center.distance(point);
-    if diameter { format!("Ø{}", format_measurement(2.0 * r)) } else { format!("R{}", format_measurement(r)) }
+    if diameter { dressed("Ø", 2.0 * r) } else { dressed("R", r) }
 }
 
 /// The angle an angular dimension measures, counterclockwise from the ray
@@ -1345,7 +1518,7 @@ pub fn radial_primitives(
     if center.distance(text_at) > r && point.distance(text_at) > EPSILON {
         let w = (text_at - point) * (1.0 / point.distance(text_at));
         out.push(Geometry::Line { start: point, end: text_at });
-        out.push(arrowhead(point, w, s.arrow_size * scale));
+        out.extend(s.arrows[1].parts(point, w, s.arrow_size * scale));
         let right = text_at.x >= point.x;
         out.push(Geometry::Text {
             look: Default::default(),
@@ -1358,24 +1531,18 @@ pub fn radial_primitives(
         });
         return out;
     }
-    let start = if diameter { center - u * r } else { center };
-    out.push(Geometry::Line { start, end: point });
-    out.push(arrowhead(point, -u, s.arrow_size * scale));
-    if diameter {
-        out.push(arrowhead(start, u, s.arrow_size * scale));
+    let along = (text_at - center).dot(u);
+    let value = LineText::new(&content, Point::ORIGIN.angle_to(u), None, scale);
+    let mut runs = vec![(if diameter { -r } else { 0.0 }, r)];
+    if value.breaks {
+        cut_out(&mut runs, (along - value.reach, along + value.reach));
     }
-    let angle = readable(Point::ORIGIN.angle_to(u));
-    let up = Point::ORIGIN.polar(1.0, angle + 90.0);
-    let along = text_at - center;
-    out.push(Geometry::Text {
-        look: Default::default(),
-        position: center + u * along.dot(u) + up * (s.gap * scale),
-        height: s.text_height * scale,
-        rotation: angle,
-        width: 0.0,
-        attach: Attach::BottomCenter,
-        content,
-    });
+    out.extend(runs.iter().map(|(a, b)| Geometry::Line { start: center + u * *a, end: center + u * *b }));
+    out.extend(s.arrows[1].parts(point, -u, s.arrow_size * scale));
+    if diameter {
+        out.extend(s.arrows[0].parts(center - u * r, u, s.arrow_size * scale));
+    }
+    out.extend(value.placed(center + u * along));
     out
 }
 
@@ -1399,20 +1566,47 @@ pub fn angular_primitives(
     }
     let mut out = Vec::new();
     // Extension lines run out from the measured points when the arc is beyond them.
-    for (p, a) in [(p1, a1), (p2, a2)] {
+    for ((p, a), without) in [(p1, a1), (p2, a2)].into_iter().zip(s.no_ext) {
         let (l, u) = (vertex.distance(p), Point::ORIGIN.polar(1.0, a));
-        if r > l + s.ext_offset * scale {
+        if !without && r > l + s.ext_offset * scale {
             out.push(Geometry::Line {
                 start: vertex + u * (l + s.ext_offset * scale),
                 end: vertex + u * (r + s.ext_beyond * scale),
             });
         }
     }
-    out.push(Geometry::Arc { center: vertex, radius: r, start_angle: a1, end_angle: a2 });
-    out.push(arrowhead(vertex.polar(r, a1), Point::ORIGIN.polar(1.0, a1 + 90.0), s.arrow_size * scale));
-    out.push(arrowhead(vertex.polar(r, a2), Point::ORIGIN.polar(1.0, a2 - 90.0), s.arrow_size * scale));
-    // Text along the arc's middle, outside it, never upside down.
+    let content = override_text(text, format_angle(sweep));
     let mid = a1 + sweep / 2.0;
+    let value = LineText::new(&content, mid - 90.0, None, scale);
+    let mut runs = vec![(a1, a1 + sweep)];
+    if value.breaks {
+        let half = (value.reach / r).to_degrees();
+        cut_out(&mut runs, (mid - half, mid + half));
+    }
+    let ends = [(a1, 90.0, (f64::NEG_INFINITY, mid)), (a2, -90.0, (mid, f64::INFINITY))];
+    let mut heads = Vec::new();
+    for (i, (a, into, half)) in ends.into_iter().enumerate() {
+        if s.no_line[i] {
+            cut_out(&mut runs, half);
+        } else {
+            heads.extend(s.arrows[i].parts(
+                vertex.polar(r, a),
+                Point::ORIGIN.polar(1.0, a + into),
+                s.arrow_size * scale,
+            ));
+        }
+    }
+    out.extend(runs.iter().map(|&(start_angle, end_angle)| {
+        // As the points give it where the arc is whole.
+        let end_angle = if end_angle == a1 + sweep { a2 } else { end_angle };
+        Geometry::Arc { center: vertex, radius: r, start_angle, end_angle }
+    }));
+    out.extend(heads);
+    if value.place != TextPlace::Above || value.below.is_some() {
+        out.extend(value.placed(vertex.polar(r, mid)));
+        return out;
+    }
+    // Text along the arc's middle, outside it, never upside down.
     let angle = readable(mid - 90.0);
     let outward = Point::ORIGIN.polar(1.0, angle + 90.0).dot(Point::ORIGIN.polar(1.0, mid)) > 0.0;
     out.push(Geometry::Text {
@@ -1422,7 +1616,7 @@ pub fn angular_primitives(
         rotation: angle,
         width: 0.0,
         attach: if outward { Attach::BottomCenter } else { Attach::TopCenter },
-        content: override_text(text, format_angle(sweep)),
+        content,
     });
     out
 }
@@ -1725,7 +1919,7 @@ fn leader_arrow(kind: LeaderArrow, tip: Point, into: Point, size: f64) -> Vec<Ge
 /// with the value beyond the leader's end.
 pub fn ordinate_primitives(feature: Point, end: Point, x_datum: bool, text: Option<&str>, scale: f64) -> Vec<Geometry> {
     let s = &dim_style();
-    let value = override_text(text, format_measurement(if x_datum { feature.x } else { feature.y }));
+    let value = override_text(text, dressed("", if x_datum { feature.x } else { feature.y }));
     // Along the leader, away from the feature; across it, where the jog goes.
     let (along, across) =
         if x_datum { (end.y - feature.y, end.x - feature.x) } else { (end.x - feature.x, end.y - feature.y) };
@@ -1774,10 +1968,10 @@ pub fn arc_length_primitives(
     let s = &dim_style();
     let sweep = (end_angle - start_angle).rem_euclid(360.0);
     let length = radius * sweep.to_radians();
-    let content = override_text(text, format_measurement(length));
+    let content = override_text(text, dressed("", length));
     let out_dir = if dim_radius >= radius { 1.0 } else { -1.0 };
     let mut out = Vec::new();
-    for a in [start_angle, end_angle] {
+    for (a, _) in [start_angle, end_angle].into_iter().zip(s.no_ext).filter(|(_, without)| !without) {
         let from = center.polar(radius + out_dir * s.ext_offset * scale, a);
         let to = center.polar(dim_radius + out_dir * s.ext_beyond * scale, a);
         out.push(Geometry::Line { start: from, end: to });
@@ -1786,8 +1980,8 @@ pub fn arc_length_primitives(
     let size = s.arrow_size * scale;
     // Arrowheads point along the arc, into each end.
     let tangent = |a: f64| Point::ORIGIN.polar(1.0, a + 90.0);
-    out.push(arrowhead(center.polar(dim_radius, start_angle), tangent(start_angle), size));
-    out.push(arrowhead(center.polar(dim_radius, end_angle), tangent(end_angle) * -1.0, size));
+    out.extend(s.arrows[0].parts(center.polar(dim_radius, start_angle), tangent(start_angle), size));
+    out.extend(s.arrows[1].parts(center.polar(dim_radius, end_angle), tangent(end_angle) * -1.0, size));
     let mid = start_angle + sweep / 2.0;
     let rotation = readable(mid - 90.0);
     let up = Point::ORIGIN.polar(1.0, rotation + 90.0);
@@ -1826,7 +2020,7 @@ pub fn jogged_primitives(
 ) -> Vec<Geometry> {
     let s = &dim_style();
     let r = center.distance(point);
-    let content = override_text(text, format!("R{}", format_measurement(r)));
+    let content = override_text(text, dressed("R", r));
     let d = point - center_override;
     let len = d.length();
     if len <= EPSILON {
@@ -1846,7 +2040,7 @@ pub fn jogged_primitives(
         Geometry::Line { start: c, end: point + n * h },
         Geometry::Line { start: point + n * h, end: point },
     ];
-    out.push(arrowhead(point, u * -1.0, h));
+    out.extend(s.arrows[1].parts(point, u * -1.0, h));
     let rotation = readable(Point::ORIGIN.angle_to(u));
     out.push(Geometry::Text {
         look: Default::default(),
@@ -1887,6 +2081,29 @@ mod tests {
         assert_eq!(angle(detail, 59.6), "60°", "no length factor");
         let fine = DimStyle { angle_decimals: 2, angle_zeros: DropZeros { leading: false, trailing: true }, ..plain };
         assert_eq!((angle(fine, 60.0), angle(fine, 22.5)), ("60°".to_string(), "22.5°".to_string()));
+    }
+
+    #[test]
+    fn extension_lines_go_from_the_offset_however_near_the_point_is() {
+        let style = DimStyle { ext_offset: 3.0, ext_beyond: 1.5, ..DEFAULT_DIM_STYLE };
+        let across = |y1: f64, y2: f64, at: f64| -> Vec<(f64, f64)> {
+            let (p1, p2, line) = (Point::new(0.0, y1), Point::new(100.0, y2), Point::new(0.0, at));
+            let g = with_dim_style(style, || {
+                dimension_primitives(p1, p2, line, 0.0, false, None, 1.0, &DimExtra::default())
+            });
+            let lines = g.iter().filter_map(|g| match g {
+                Geometry::Line { start, end } if (start.x - end.x).abs() < 1e-9 => Some((start.y, end.y)),
+                _ => None,
+            });
+            lines.collect()
+        };
+        assert_eq!(across(0.0, 0.0, 10.0), [(3.0, 11.5); 2]);
+        assert_eq!(across(0.0, 0.0, -10.0), [(-3.0, -11.5); 2]);
+        // Nearer than the offset, as AutoCAD has it: from past the line back.
+        assert_eq!(across(0.0, 0.0, 1.0), [(3.0, 2.5); 2]);
+        // On the line: to the other's side, or up.
+        assert_eq!(across(0.0, 10.0, 0.0), [(-3.0, -1.5), (7.0, -1.5)]);
+        assert_eq!(across(0.0, 0.0, 0.0), [(3.0, 1.5); 2]);
     }
 
     #[test]

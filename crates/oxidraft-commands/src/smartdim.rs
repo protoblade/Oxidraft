@@ -164,7 +164,7 @@ impl SmartDim {
     fn radial(&self, center: Point, radius: f64, diameter: bool, at: Point) -> Geometry {
         let angle = if at.approx_eq(center) { 0.0 } else { center.angle_to(at) };
         Geometry::RadialDimension {
-            style: None,
+            own: None,
             center,
             point: center.polar(radius, angle),
             text_at: at,
@@ -282,7 +282,7 @@ impl Command for SmartDim {
             (Stage::Angular { a, b }, Input::Point(at)) => {
                 let (vertex, p1, p2) = Angle::Lines { a, b }.rays(at);
                 let g =
-                    Geometry::AngularDimension { style: None, vertex, p1, p2, arc: at, text: None, scale: self.scale };
+                    Geometry::AngularDimension { own: None, vertex, p1, p2, arc: at, text: None, scale: self.scale };
                 self.add(ctx, g);
             }
             (Stage::Inner, input) => {
@@ -369,7 +369,7 @@ impl Command for SmartDim {
             Stage::Angular { a, b } => {
                 let (vertex, p1, p2) = Angle::Lines { a, b }.rays(cursor);
                 vec![Geometry::AngularDimension {
-                    style: None,
+                    own: None,
                     vertex,
                     p1,
                     p2,

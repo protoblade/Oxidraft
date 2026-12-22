@@ -55,7 +55,7 @@ impl DimRadial {
     fn geometry(&self, center: Point, radius: f64, at: Point) -> Geometry {
         let angle = if at.approx_eq(center) { 0.0 } else { center.angle_to(at) };
         Geometry::RadialDimension {
-            style: None,
+            own: None,
             center,
             point: center.polar(radius, angle),
             text_at: at,
@@ -184,7 +184,7 @@ impl Default for DimAngular {
 impl DimAngular {
     fn geometry(&self, angle: Angle, at: Point) -> Geometry {
         let (vertex, p1, p2) = angle.rays(at);
-        Geometry::AngularDimension { style: None, vertex, p1, p2, arc: at, text: self.text.clone(), scale: self.scale }
+        Geometry::AngularDimension { own: None, vertex, p1, p2, arc: at, text: self.text.clone(), scale: self.scale }
     }
 }
 

@@ -8,6 +8,8 @@ pub mod assoc_array;
 pub mod boundary;
 pub mod centermark;
 mod clip;
+mod dim_arrow;
+mod dim_picture;
 pub mod dimassoc;
 mod document;
 pub mod dynamic;
@@ -31,6 +33,8 @@ mod xref;
 
 pub use annotation::{Attach, TextLook, TextStyle};
 pub use clip::clip_to_convex;
+pub use dim_arrow::DimArrow;
+pub use dim_picture::{DimOwn, DimPicture};
 pub use document::{
     AttributeDisplay, Block, BlockEntity, CurrentProps, Document, DrawingProperties, Group, Layer, LayerState,
     NamedView, Styled, StyledRef, check_name, sanitize_name,

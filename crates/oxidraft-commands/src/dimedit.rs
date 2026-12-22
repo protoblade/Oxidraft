@@ -5,7 +5,7 @@
 use oxidraft_geom::{Point, Segment, curve::Seg};
 use oxidraft_model::{
     EntityId, Geometry,
-    annotation::{DEFAULT_DIM_STYLE, DimExtra, DimStyle, DropZeros, Inspection, InspectionShape},
+    annotation::{DEFAULT_DIM_STYLE, DimExtra, DimStyle, DropZeros, Inspection, InspectionShape, TextPlace},
 };
 
 use crate::{Command, Ctx, Input, Prompt, Step};
@@ -531,8 +531,10 @@ impl Command for DimJogLine {
 }
 
 /// The dimension variables DIMOVERRIDE can set on a dimension.
-const OVERRIDABLE: &[&str] =
-    &["DIMTXT", "DIMASZ", "DIMEXO", "DIMEXE", "DIMGAP", "DIMDEC", "DIMLFAC", "DIMRND", "DIMZIN"];
+const OVERRIDABLE: &[&str] = &[
+    "DIMTXT", "DIMASZ", "DIMEXO", "DIMEXE", "DIMGAP", "DIMDEC", "DIMLFAC", "DIMRND", "DIMZIN", "DIMTAD", "DIMTIH",
+    "DIMSE1", "DIMSE2", "DIMSD1", "DIMSD2",
+];
 
 fn set_variable(style: &mut DimStyle, name: &str, v: f64) -> Result<(), String> {
     let whole = |most: f64| (0.0..=most).contains(&v) && v.fract() == 0.0;
@@ -549,6 +551,17 @@ fn set_variable(style: &mut DimStyle, name: &str, v: f64) -> Result<(), String> 
         "DIMZIN" if whole(15.0) => {
             style.zeros = DropZeros { leading: v as u8 & 4 != 0, trailing: v as u8 & 8 != 0 };
         }
+        // The text in the line, above it or below it.
+        "DIMTAD" if v == 0.0 => style.place = TextPlace::Centered,
+        "DIMTAD" if v == 1.0 => style.place = TextPlace::Above,
+        "DIMTAD" if v == 4.0 => style.place = TextPlace::Below,
+        // On (1) or off (0): the text level, and an extension line or a
+        // half of the dimension line left out.
+        "DIMTIH" if whole(1.0) => style.level = v != 0.0,
+        "DIMSE1" if whole(1.0) => style.no_ext[0] = v != 0.0,
+        "DIMSE2" if whole(1.0) => style.no_ext[1] = v != 0.0,
+        "DIMSD1" if whole(1.0) => style.no_line[0] = v != 0.0,
+        "DIMSD2" if whole(1.0) => style.no_line[1] = v != 0.0,
         _ => return Err(format!("Invalid value for {name}.")),
     }
     Ok(())
@@ -564,6 +577,16 @@ fn variable(style: &DimStyle, name: &str) -> String {
         "DIMLFAC" => format!("{:.4}", style.linear_factor),
         "DIMRND" => format!("{:.4}", style.rounding),
         "DIMZIN" => (u8::from(style.zeros.leading) * 4 + u8::from(style.zeros.trailing) * 8).to_string(),
+        "DIMTAD" => match style.place {
+            TextPlace::Centered => "0".into(),
+            TextPlace::Above => "1".into(),
+            TextPlace::Below => "4".into(),
+        },
+        "DIMTIH" => u8::from(style.level).to_string(),
+        "DIMSE1" => u8::from(style.no_ext[0]).to_string(),
+        "DIMSE2" => u8::from(style.no_ext[1]).to_string(),
+        "DIMSD1" => u8::from(style.no_line[0]).to_string(),
+        "DIMSD2" => u8::from(style.no_line[1]).to_string(),
         _ => style.decimals.to_string(),
     }
 }
@@ -859,7 +882,7 @@ mod tests {
     use oxidraft_geom::Point;
     use oxidraft_model::{
         Document, Geometry,
-        annotation::{DimExtra, DimStyle},
+        annotation::{DimExtra, DimStyle, TextPlace},
     };
 
     fn run(e: &mut Engine, d: &mut Document, inputs: &[&str]) {
@@ -946,6 +969,18 @@ mod tests {
         assert_eq!(extra(&d).0.style.map(|s| s.text_height), Some(5.0));
         run(&mut e, &mut d, &["dimupdate", "all", ""]);
         assert_eq!(extra(&d).0.style, None);
+        // The text in the line and level, and no first extension line.
+        let lines = |d: &Document| {
+            let g = &d.entities().find(|x| matches!(x.geometry, Geometry::Dimension { .. })).unwrap().geometry;
+            g.primitives().unwrap().iter().filter(|g| matches!(g, Geometry::Line { .. })).count()
+        };
+        let before = lines(&d);
+        run(&mut e, &mut d, &["dimoverride", "dimtad", "0", "dimtih", "1", "dimse1", "1", "", "all", ""]);
+        let own = extra(&d).0.style.unwrap();
+        assert_eq!((own.place, own.level, own.no_ext), (TextPlace::Centered, true, [true, false]));
+        assert_eq!(lines(&d), before, "an extension line less, and the dimension line in two");
+        run(&mut e, &mut d, &["dimoverride", "dimtad", "3"]);
+        assert!(e.history().iter().any(|l| l.contains("Invalid value for DIMTAD")));
     }
 
     #[test]
@@ -960,7 +995,7 @@ mod tests {
             diameter: false,
             text: None,
             scale: 1.0,
-            style: Some(Box::new(detail)),
+            own: Some(Box::new(detail.into())),
         });
         let linear = d.entities().find(|x| matches!(x.geometry, Geometry::Dimension { .. })).unwrap().id;
         d.begin("X");
@@ -1031,7 +1066,7 @@ mod tests {
     fn dimbreak_cuts_where_objects_cross() {
         let (mut e, mut d) = (Engine::new(), doc());
         // A line across the dimension line and the first extension line.
-        d.add(Geometry::Line { start: Point::new(-5.0, 2.0), end: Point::new(15.0, 22.0) });
+        d.add(Geometry::Line { start: Point::new(-12.0, 0.0), end: Point::new(36.0, 20.0) });
         run(&mut e, &mut d, &["dimbreak"]);
         click(&mut e, &mut d, 25.0, 10.0);
         run(&mut e, &mut d, &[""]);
