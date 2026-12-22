@@ -408,11 +408,11 @@ impl<'a> Plotter<'a> {
         }
     }
 
-    /// Text placed as the drawing area places it: lines set left, the block
-    /// anchored by its attachment between the first line's capitals and
-    /// the last line's baseline.
+    /// Text placed as the drawing area places it: the block anchored by its
+    /// attachment between the first line's capitals and the last line's
+    /// baseline, its lines set left, centered or right by it.
     fn text(&mut self, g: &Geometry, color: Rgb, pen: f64) {
-        let Geometry::Text { position, height, rotation, width, attach, content, look } = g else { return };
+        let Geometry::Text { height, rotation, attach, content, look, .. } = g else { return };
         let size = height / 0.7;
         let wf = if look.width_factor > 0.0 { look.width_factor } else { 1.0 };
         let style = self.doc.text_style(&look.style);
@@ -434,19 +434,11 @@ impl<'a> Plotter<'a> {
             return;
         }
         let face = font::typeface(&font);
-        let lines = font::lines_in(face, content, if *width > 0.0 { width / (size * wf) } else { 0.0 });
-        let widest = lines.iter().map(|l| face.width(l)).fold(0.0, f64::max) * wf;
-        let row = face.row_height();
-        let span = 0.7 + (lines.len() as f64 - 1.0) * row;
-        let (fx, fy) = attach.fractions();
-        for (i, line) in lines.into_iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let local = Point::new(-fx * widest, -0.7 + fy * span - i as f64 * row) * size;
-            let at = *position + local.rotated_about(Point::ORIGIN, *rotation);
+        let (fx, _) = attach.fractions();
+        for (line, at) in font::placed_lines(face, g) {
+            let back = Point::new(-fx * face.width(&line) * wf * size, 0.0);
             let item = Item::Text {
-                at: self.paper(at),
+                at: self.paper(at + back.rotated_about(Point::ORIGIN, *rotation)),
                 rotation: rotation + self.twist(),
                 size: size * self.unit(),
                 text: line,
@@ -798,6 +790,36 @@ mod tests {
         let Item::Text { at, size, .. } = texts[1] else { panic!() };
         assert!(at.approx_eq(Point::new(15.0, 25.0)) && (size - 5.0).abs() < 1e-9);
         assert!(matches!(sheet.items.last(), Some(Item::Stroke { width: 2.0, wide: true, .. })));
+    }
+
+    #[test]
+    fn a_texts_lines_plot_aligned_as_its_attached() {
+        // Where the lines start and end on the paper (5 in, at 1:1).
+        let ends = |attach: Attach| {
+            let mut doc = Document::new();
+            doc.add(Geometry::Text {
+                look: Default::default(),
+                position: Point::new(30.0, 20.0),
+                height: 3.5,
+                rotation: 0.0,
+                width: 0.0,
+                attach,
+                content: "WWW\\Pi".into(),
+            });
+            let area = Aabb::from_points(Point::ORIGIN, Point::new(60.0, 60.0));
+            let sheet = render(&doc, MODEL, &settings(area)).unwrap();
+            let face = font::typeface(&doc.text_style("Standard").unwrap().font);
+            let ends = sheet.items.iter().filter_map(|i| match i {
+                Item::Text { at, size, text, .. } => Some((at.x, at.x + face.width(text) * size)),
+                _ => None,
+            });
+            ends.collect::<Vec<_>>()
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(ends(Attach::TopLeft).iter().all(|e| near(e.0, 35.0)));
+        assert!(ends(Attach::TopRight).iter().all(|e| near(e.1, 35.0)));
+        let center = ends(Attach::TopCenter);
+        assert!(center.len() == 2 && center.iter().all(|e| near((e.0 + e.1) / 2.0, 35.0)), "{center:?}");
     }
 
     #[test]

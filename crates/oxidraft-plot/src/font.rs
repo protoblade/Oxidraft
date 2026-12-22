@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
+use oxidraft_geom::Point;
+use oxidraft_model::Geometry;
+use oxidraft_model::annotation::{LINE_SPACING, wrap_lines};
 use ttf_parser::{Face, GlyphId};
 
 pub struct Typeface {
@@ -320,39 +323,32 @@ pub fn typeface(font: &str) -> &'static Typeface {
     loaded.unwrap_or(&FONT)
 }
 
-/// Text broken into lines: at paragraph marks, and where a line would run
-/// past `wrap` ems (0 for no wrapping), between words.
-pub fn lines(content: &str, wrap: f64) -> Vec<String> {
-    lines_in(&FONT, content, wrap)
-}
+/// How much wider than its box a line of a TrueType font's text may be drawn
+/// before it breaks: capitals are drawn as 0.7 of the em, but AutoCAD
+/// scales Arial by its real 0.717, so its lines are that much shorter.
+/// Boxes made to fit their text would break it otherwise.
+pub const ROOM: f64 = 0.7175 / 0.7;
 
-/// [`lines`] in typeface `face`.
+/// A text's lines in typeface `face`, broken where they'd be wider than
+/// `wrap` ems (0 for no wrapping).
 pub fn lines_in(face: &Typeface, content: &str, wrap: f64) -> Vec<String> {
-    wrap_lines(content, wrap, |s| face.width(s))
+    wrap_lines(content, wrap * ROOM, |s| face.width(s))
 }
 
-/// Text broken into lines at paragraph marks, and where a line would be
-/// wider than `wrap` (0 for no wrapping) as `width` measures it.
-pub fn wrap_lines(content: &str, wrap: f64, width: impl Fn(&str) -> f64) -> Vec<String> {
-    let mut out = Vec::new();
-    for paragraph in oxidraft_model::annotation::plain_text(content).split('\n') {
-        if wrap <= 0.0 {
-            out.push(paragraph.to_string());
-            continue;
-        }
-        let mut line = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && width(&candidate) > wrap {
-                out.push(std::mem::take(&mut line));
-                line = word.to_string();
-            } else {
-                line = candidate;
-            }
-        }
-        out.push(line);
-    }
-    out
+/// Text `g`'s lines in typeface `face`, each with the point on its baseline
+/// where the text's attachment has it: its start, middle or end. (What
+/// [`crate::rich`] does for text that changes its look.)
+pub fn placed_lines(face: &Typeface, g: &Geometry) -> Vec<(String, Point)> {
+    let Geometry::Text { position, height, rotation, width, attach, content, look } = g else { return Vec::new() };
+    let size = height / 0.7;
+    let wf = if look.width_factor > 0.0 { look.width_factor } else { 1.0 };
+    let lines = lines_in(face, content, if *width > 0.0 { width / (size * wf) } else { 0.0 });
+    let row = LINE_SPACING * 0.7;
+    let span = 0.7 + (lines.len() as f64 - 1.0) * row;
+    let top = attach.fractions().1 * span - 0.7;
+    let at =
+        |i: usize| *position + (Point::new(0.0, top - i as f64 * row) * size).rotated_about(Point::ORIGIN, *rotation);
+    lines.into_iter().enumerate().map(|(i, line)| (line, at(i))).filter(|(line, _)| !line.trim().is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -378,9 +374,13 @@ mod tests {
         assert!(FONT.glyph('A') != 0 && FONT.glyph('ł') != 0, "Latin Extended is covered");
         assert!((0.6..0.8).contains(&FONT.cap_height()));
         assert!(FONT.row_height() > FONT.ascent());
-        assert_eq!(lines("A\\PB C", 0.0), vec!["A", "B C"]);
+        assert_eq!(lines_in(&FONT, "A\\PB C", 0.0), ["A", "B C"]);
         let w = FONT.width("WALL WALL");
-        assert_eq!(lines("WALL WALL WALL", w + 0.01), vec!["WALL WALL", "WALL"]);
+        assert_eq!(lines_in(&FONT, "WALL WALL WALL", w + 0.01), ["WALL WALL", "WALL"]);
+        // A box AutoCAD made to fit its text, a little narrower than it's
+        // drawn here, holds it.
+        assert_eq!(lines_in(&FONT, "WALL WALL", w * 0.98), ["WALL WALL"]);
+        assert_eq!(lines_in(&FONT, "WALL WALL", w * 0.95), ["WALL", "WALL"]);
     }
 
     #[test]

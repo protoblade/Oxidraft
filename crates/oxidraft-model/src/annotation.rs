@@ -1,6 +1,8 @@
 //! Text, dimensions and leaders: their layout in drawing units, and how
 //! dimensions and leaders break down into lines, arrowheads and text.
 
+use std::ops::Range;
+
 use oxidraft_geom::{
     Aabb, EPSILON, Point, Segment,
     curve::{ArcSeg, Seg, carrier_points},
@@ -238,8 +240,9 @@ pub struct RunFormat {
     /// left, and how what follows one lines up with it: `l` starting at it,
     /// `c` centered on it, `r` ending at it, `d` its decimal point at it.
     pub tabs: Vec<(f64, char)>,
-    /// `\pq…;`: how its lines align: `l`eft, `c`enter or `r`ight.
-    pub align: char,
+    /// `\pq…;`: how its lines align: `l`eft, `c`enter or `r`ight; `None`
+    /// for as the text's attachment has them.
+    pub align: Option<char>,
 }
 
 impl Default for RunFormat {
@@ -261,12 +264,25 @@ impl Default for RunFormat {
             spacing: (0.0, 0.0),
             line_spacing: None,
             tabs: Vec::new(),
-            align: 'l',
+            align: None,
         }
     }
 }
 
 impl RunFormat {
+    /// Where its lines sit in the text's width, as a fraction of what they
+    /// leave free: 0 at the left, 1 at the right. The text's attachment
+    /// says so (centered in its middle, right aligned at its right) unless
+    /// the paragraph does.
+    pub fn aligned(&self, attach: Attach) -> f64 {
+        match self.align {
+            None => attach.fractions().0,
+            Some('c') => 0.5,
+            Some('r') => 1.0,
+            Some(_) => 0.0,
+        }
+    }
+
     /// The font to look for: the family's bold or italic face when asked
     /// for (`Arial Bold`), as font files name them.
     pub fn font_name(&self) -> Option<String> {
@@ -460,7 +476,7 @@ pub fn mtext_runs(s: &str, height: f64) -> Vec<Run> {
                             format.tabs = stop(v).into_iter().collect();
                             in_tabs = true;
                         }
-                        ("q", _) => format.align = v.chars().next().unwrap_or('l'),
+                        ("q", _) => format.align = v.chars().next().filter(char::is_ascii_alphabetic),
                         _ => {}
                     }
                 }
@@ -507,9 +523,65 @@ pub fn text_extent(content: &str, height: f64, wrap_width: f64) -> (f64, f64) {
     (widest, height + (lines - 1) as f64 * height * LINE_SPACING)
 }
 
-/// How wide a line of text is in a font, in multiples of the text's
-/// height; `None` when it can't be measured.
-pub type Measure = fn(font: &str, line: &str) -> Option<f64>;
+/// Which of a paragraph's words go on which line. `words` are the width of
+/// the spaces before each word (none before the first) and its own;
+/// `limit` is how long a line may be, the first being line 0. A word too
+/// long for any line has one of its own, and spaces never start a line.
+pub fn break_lines(words: &[(f64, f64)], limit: impl Fn(usize) -> f64) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut length, mut begun) = (0, 0.0, false);
+    for (i, &(space, word)) in words.iter().enumerate() {
+        let longer = if i == start { word } else { length + space + word };
+        if begun && word > 0.0 && longer > limit(out.len()) {
+            out.push(start..i);
+            (start, length) = (i, word);
+        } else {
+            length = longer;
+        }
+        begun |= word > 0.0;
+    }
+    out.push(start..words.len());
+    out
+}
+
+/// What text shows (see [`plain_text`]) as lines: a new one at each
+/// paragraph mark, and between words where one would be wider than `wrap`
+/// (0 for no wrapping) as `width` measures it. The spaces a line of several
+/// ends with don't count towards its width, so they're left off.
+pub fn wrap_lines(content: &str, wrap: f64, width: impl Fn(&str) -> f64) -> Vec<String> {
+    let plain = plain_text(content);
+    if wrap <= 0.0 && !plain.contains('\n') {
+        return vec![plain];
+    }
+    let mut out = Vec::new();
+    for paragraph in plain.split('\n') {
+        if wrap <= 0.0 {
+            out.push(paragraph.trim_end_matches(' ').to_string());
+            continue;
+        }
+        let words: Vec<&str> = paragraph.split(' ').collect();
+        let space = width(" ");
+        let widths: Vec<(f64, f64)> =
+            words.iter().map(|w| (space, if w.is_empty() { 0.0 } else { width(w) })).collect();
+        for line in break_lines(&widths, |_| wrap) {
+            out.push(words[line].join(" ").trim_end_matches(' ').to_string());
+        }
+    }
+    out
+}
+
+/// How a line of text measures in a font.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measured {
+    /// Its width, in multiples of the text's height.
+    pub width: f64,
+    /// How many times as wide as the text's box a line may be before it
+    /// breaks: more than 1 where AutoCAD draws the font narrower.
+    pub room: f64,
+}
+
+/// Measures a line of text in a font; `None` when it can't be measured.
+pub type Measure = fn(font: &str, line: &str) -> Option<Measured>;
 
 static MEASURE: std::sync::RwLock<Option<Measure>> = std::sync::RwLock::new(None);
 static STYLE_FONTS: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
@@ -533,11 +605,8 @@ pub fn set_style_fonts(styles: &[TextStyle]) {
     }
 }
 
-/// A line's width in multiples of the text height, in style `style`'s font.
-fn line_width(style: &str, line: &str) -> f64 {
-    if line.is_empty() {
-        return CHAR_WIDTH;
-    }
+/// How a line measures in style `style`'s font.
+fn measured(style: &str, line: &str) -> Measured {
     let measure = MEASURE.read().ok().and_then(|m| *m);
     let measured = measure.and_then(|m| {
         let fonts = STYLE_FONTS.read().ok()?;
@@ -545,57 +614,46 @@ fn line_width(style: &str, line: &str) -> f64 {
         let font = fonts.iter().find(|(s, _)| *s == style).map_or("", |(_, f)| f.as_str());
         m(font, line)
     });
-    measured.unwrap_or(line.chars().count() as f64 * CHAR_WIDTH)
+    measured.unwrap_or(Measured { width: line.chars().count() as f64 * CHAR_WIDTH, room: 1.0 })
 }
 
 /// [`text_extent`] measured in style `style`'s font, lines wrapped
 /// between words as the drawing area wraps them.
 fn text_extent_in(content: &str, height: f64, wrap_width: f64, style: &str) -> (f64, f64) {
-    let width = |s: &str| line_width(style, s) * height;
-    let (mut lines, mut widest) = (0usize, 0.0f64);
-    for paragraph in text_lines(content) {
-        if wrap_width <= EPSILON {
-            lines += 1;
-            widest = widest.max(width(&paragraph));
-            continue;
-        }
-        let mut line = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && width(&candidate) > wrap_width {
-                lines += 1;
-                widest = widest.max(width(&line));
-                line = word.to_string();
-            } else {
-                line = candidate;
-            }
-        }
-        lines += 1;
-        widest = widest.max(width(&line));
+    let width = |s: &str| measured(style, s).width;
+    let wrap = if wrap_width > EPSILON { wrap_width / height * measured(style, " ").room } else { 0.0 };
+    let mut lines = wrap_lines(content, wrap, width);
+    // A paragraph mark at the very end starts no line.
+    if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
     }
-    let lines = lines.max(1);
-    (widest, height + (lines - 1) as f64 * height * LINE_SPACING)
+    let widest = lines.iter().map(|l| width(l)).fold(0.0, f64::max);
+    (widest * height, height + (lines.len() - 1) as f64 * height * LINE_SPACING)
 }
 
 /// The space MTEXT's paragraphs put between them (`\pb…;`, `\pa…;`), in
 /// multiples of its height.
 pub fn paragraph_gaps(content: &str) -> f64 {
+    paragraph_formats(content).windows(2).map(|w| w[0].spacing.1 + w[1].spacing.0).sum()
+}
+
+/// Each paragraph's format, its first run's; none when they're all the
+/// usual one.
+fn paragraph_formats(content: &str) -> Vec<RunFormat> {
     if !content.contains("\\p") {
-        return 0.0;
+        return Vec::new();
     }
-    let runs = mtext_runs(content, 1.0);
-    // Each paragraph's format: its first run's.
-    let mut formats: Vec<&RunFormat> = Vec::new();
+    let mut formats = Vec::new();
     let mut start = true;
-    for r in &runs {
+    for r in mtext_runs(content, 1.0) {
         for c in r.text.chars() {
             if start {
-                formats.push(&r.format);
+                formats.push(r.format.clone());
             }
             start = c == '\n';
         }
     }
-    formats.windows(2).map(|w| w[0].spacing.1 + w[1].spacing.0).sum()
+    formats
 }
 
 /// The text box's corners in world coordinates (counterclockwise from its
@@ -620,7 +678,21 @@ pub fn text_box(
         h = c.heights.iter().copied().fold(height + (h - height) / c.count as f64, f64::max);
     }
     let (fx, fy) = attach.fractions();
-    let (x0, y0) = (-fx * w, -h * (1.0 - fy));
+    let mut x0 = -fx * w;
+    let y0 = -h * (1.0 - fy);
+    // Paragraphs aligned otherwise than the attachment has them sit in the
+    // text's whole width: from the leftmost one's start to the rightmost's end.
+    if wrap_width > EPSILON && look.columns.as_ref().is_none_or(|c| c.count <= 1) {
+        let aligned = paragraph_formats(content).iter().map(|f| f.aligned(attach)).fold(None, |ends, a| {
+            let (lo, hi) = ends.unwrap_or((a, a));
+            Some((a.min(lo), a.max(hi)))
+        });
+        if let Some((lo, hi)) = aligned {
+            let free = wrap_width - w;
+            x0 = -fx * wrap_width + (lo * free).min(hi * free);
+            w += (hi - lo) * free.abs();
+        }
+    }
     [(x0, y0), (x0 + w, y0), (x0 + w, y0 + h), (x0, y0 + h)]
         .map(|(x, y)| (position + Point::new(x, y)).rotated_about(position, rotation))
 }
@@ -1835,7 +1907,7 @@ mod tests {
             ((-1.0, 2.0), 1.0, (0.5, 1.0), Some(('m', 1.5)))
         );
         assert_eq!(f.tabs, [(2.0, 'l'), (4.0, 'c'), (6.0, 'r'), (8.0, 'd')]);
-        assert_eq!(f.align, 'c');
+        assert_eq!(f.align, Some('c'));
         assert_eq!(mtext_runs("\\pxse2;x", 1.0)[0].format.line_spacing, Some(('e', 2.0)));
         assert_eq!(paragraph_gaps("{\\pxa1;a}\\P{\\pxb2;b}\\Pc"), 3.0);
     }
@@ -1856,6 +1928,38 @@ mod tests {
         assert!((h2 - (2.0 + 2.0 * LINE_SPACING)).abs() < 1e-9);
         let (w3, h3) = text_extent("abcdefghij", 1.0, 3.0);
         assert!((w3 - 3.0).abs() < 1e-9 && h3 > 1.0, "long lines wrap at the width");
+    }
+
+    #[test]
+    fn lines_break_between_words() {
+        let lines = |content: &str, wrap: f64| wrap_lines(content, wrap, |s| s.chars().count() as f64);
+        assert_eq!(lines("one two three", 7.0), ["one two", "three"]);
+        // A word too long for a line has one of its own.
+        assert_eq!(lines("a wonderful b", 5.0), ["a", "wonderful", "b"]);
+        // The spaces a paragraph starts with stay; those a line ends with go.
+        assert_eq!(lines("  one two  \\Pthree ", 5.0), ["  one", "two", "three"]);
+        assert_eq!(lines("one \\P two ", 0.0), ["one", " two"]);
+        // A single line's own: a TEXT is as wide as it's typed.
+        assert_eq!(lines("one ", 0.0), ["one "]);
+        assert_eq!(lines("", 5.0), [""]);
+    }
+
+    #[test]
+    fn text_boxes_follow_their_paragraphs_alignment() {
+        let ends = |content: &str, width: f64, attach: Attach| {
+            let b = text_box(Point::ORIGIN, 1.0, 0.0, width, attach, content, &TextLook::default());
+            [b[0].x, b[1].x].map(|x| (x * 1e6).round() / 1e6)
+        };
+        // "abcde" is estimated 3 wide, in a text 10 wide.
+        assert_eq!(ends("abcde", 10.0, Attach::TopRight), [-3.0, 0.0]);
+        assert_eq!(ends("\\pxqr;abcde", 10.0, Attach::TopLeft), [7.0, 10.0]);
+        assert_eq!(ends("\\pxqc;abcde", 10.0, Attach::TopLeft), [3.5, 6.5]);
+        assert_eq!(ends("\\pxql;abcde", 10.0, Attach::TopRight), [-10.0, -7.0]);
+        assert_eq!(ends("\\pxi1;abcde", 10.0, Attach::TopCenter), [-1.5, 1.5]);
+        // One at each side: all of it.
+        assert_eq!(ends("\\pxql;abcde\\P\\pxqr;abcde", 10.0, Attach::TopLeft), [0.0, 10.0]);
+        // Without a width: within the widest line.
+        assert_eq!(ends("\\pxqr;abcde\\Pa", 0.0, Attach::TopLeft), [0.0, 3.0]);
     }
 
     #[test]

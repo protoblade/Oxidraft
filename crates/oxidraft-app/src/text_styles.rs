@@ -199,7 +199,7 @@ impl OxidraftApp {
                 let baseline = galley.rows.first().map_or(22.0, |r| r.pos.y + r.row.size.y * 0.8);
                 let shape = egui::epaint::TextShape::new(anchor - vec2(0.0, baseline), galley, theme::text());
                 let (wf, ob) = (d.edit.width_factor as f32, d.edit.oblique as f32);
-                crate::canvas::paint_text(&painter, shape, anchor, wf, ob, 0.0);
+                crate::canvas::paint_text(&painter, shape, anchor, vec2(wf, 1.0), ob);
                 if let Some(name) = &mut d.naming {
                     ui.horizontal(|ui| {
                         ui.label("Style Name:");

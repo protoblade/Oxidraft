@@ -147,18 +147,17 @@ fn paint_items(
                 if px < 2.0 {
                     continue;
                 }
-                // Few distinct sizes keep egui's glyph cache small.
-                let px = 2f32.powf((px.min(400.0).log2() * 8.0).round() / 8.0);
-                let font = crate::fonts::font_id(painter.ctx(), font, px);
+                // Of few distinct sizes; stretched to its own width, which
+                // it was placed by.
+                let (glyphs, grown) = crate::canvas::glyph_size(px);
+                let stretch = vec2(*width_factor as f32 * px / glyphs, grown);
+                let font = crate::fonts::font_id(painter.ctx(), font, glyphs);
                 let galley = painter.layout_no_wrap(text.clone(), font, rgb(*color));
-                let baseline = galley.rows.first().map_or(px * 0.8, |row| {
-                    row.pos.y + row.row.glyphs.first().map_or(row.row.size.y * 0.8, |g| g.pos.y)
-                });
+                let baseline = crate::canvas::first_baseline(&galley, glyphs);
                 let angle = -(*rotation as f32).to_radians();
                 let pos = to(*at) - egui::emath::Rot2::from_angle(angle) * vec2(0.0, baseline);
                 let shape = egui::epaint::TextShape::new(pos, galley, rgb(*color)).with_angle(angle);
-                let (wf, oblique) = (*width_factor as f32, *oblique as f32);
-                crate::canvas::paint_text(painter, shape, to(*at), wf, oblique, 0.0);
+                crate::canvas::paint_text(painter, shape, to(*at), stretch, *oblique as f32);
             }
             Item::Clipped { clip: frame, shape, items } => {
                 let clip = Rect::from_two_pos(to(frame.min), to(frame.max)).intersect(painter.clip_rect());

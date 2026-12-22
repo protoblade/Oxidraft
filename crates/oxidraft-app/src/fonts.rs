@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui::{self, Context, FontData, FontDefinitions, FontFamily, Id};
+use oxidraft_model::annotation::Measured;
 use oxidraft_plot::font::typeface;
 
 /// The style fonts given to one egui context.
@@ -103,11 +104,11 @@ pub(crate) fn inline_fonts(doc: &oxidraft_model::Document) -> Vec<String> {
     out
 }
 
-/// A line's width in the font text shows in, in multiples of its height
+/// How a line measures in the font text shows in, in multiples of its height
 /// (capitals are 0.7 of a TrueType font's em; an SHX font's are 1).
-pub(crate) fn measure(font: &str, line: &str) -> Option<f64> {
-    if let Some(shx) = oxidraft_plot::shx::shx_font(font) {
-        return Some(shx.width(line));
-    }
-    Some(typeface(font).width(line) / 0.7)
+pub(crate) fn measure(font: &str, line: &str) -> Option<Measured> {
+    Some(match oxidraft_plot::shx::shx_font(font) {
+        Some(shx) => Measured { width: shx.width(line), room: oxidraft_plot::shx::ROOM },
+        None => Measured { width: typeface(font).width(line) / 0.7, room: oxidraft_plot::font::ROOM },
+    })
 }

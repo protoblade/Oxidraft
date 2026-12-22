@@ -6,9 +6,9 @@
 
 use oxidraft_geom::Point;
 use oxidraft_model::Geometry;
-use oxidraft_model::annotation::{LINE_SPACING, RunFormat, mtext_runs};
+use oxidraft_model::annotation::{LINE_SPACING, RunFormat, break_lines, mtext_runs};
 
-use crate::font::{self, Typeface};
+use crate::font;
 use crate::shx::{self, ShxFont};
 
 /// One piece of a line in one format.
@@ -99,75 +99,11 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
     let Geometry::Text { position, height, rotation, width, attach, content, look } = g else { return Vec::new() };
     let wf = if look.width_factor > 0.0 { look.width_factor } else { 1.0 };
     let big = shx::shx_font(big_font);
-    let style_shx = shx::shx_font(style_font);
-    let style_face: &Typeface = font::typeface(style_font);
     let runs = mtext_runs(content, *height);
     let fonts: Vec<String> = runs.iter().map(|r| run_font(&r.format, style_font)).collect();
     // Each character with its run, in the order plain_text has them.
     let chars: Vec<(char, usize)> =
         runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
-    // Each paragraph wrapped in its own width: the text's, less its
-    // indents (and its first line's).
-    let mut paragraph_runs = vec![chars.first().map_or(0, |c| c.1)];
-    for (k, (c, r)) in chars.iter().enumerate() {
-        if *c == '\n' {
-            paragraph_runs.push(chars.get(k + 1).map_or(*r, |n| n.1));
-        }
-    }
-    let plain: String = chars.iter().map(|c| c.0).collect();
-    let mut lines: Vec<String> = Vec::new();
-    for (p, paragraph) in plain.split('\n').enumerate() {
-        if *width <= 0.0 {
-            lines.push(paragraph.to_string());
-            continue;
-        }
-        let f = paragraph_runs.get(p).and_then(|r| runs.get(*r)).map(|r| &r.format);
-        let ((first, left), right) = f.map_or(((0.0, 0.0), 0.0), |f| (f.indent, f.right_indent));
-        let wrap =
-            |first_line: bool| ((width / height - left - right - if first_line { first } else { 0.0 }) / wf).max(1e-6);
-        let (mut line, mut first_line) = (String::new(), true);
-        for word in paragraph.split(' ') {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && text_width(style_font, big, &candidate) > wrap(first_line) {
-                lines.push(std::mem::replace(&mut line, word.to_string()));
-                first_line = false;
-            } else {
-                line = candidate;
-            }
-        }
-        lines.push(line);
-    }
-    // A line's pieces, matched to the characters in order; and whether it
-    // starts a paragraph (for its indent).
-    let mut k = 0;
-    let mut starts: Vec<bool> = Vec::with_capacity(lines.len());
-    let lines: Vec<Vec<(String, usize)>> = lines
-        .iter()
-        .map(|line| {
-            let mut out: Vec<(String, usize)> = Vec::new();
-            let mut first = true;
-            for c in line.chars() {
-                while k < chars.len() && chars[k].0 != c {
-                    k += 1;
-                }
-                if first {
-                    starts.push(k == 0 || chars.get(k - 1).is_some_and(|p| p.0 == '\n'));
-                    first = false;
-                }
-                let run = chars.get(k).map_or(0, |x| x.1);
-                k += 1;
-                // A tab is a piece of its own, to go to the next stop.
-                match out.last_mut() {
-                    Some((text, r)) if *r == run && c != '\t' && text != "\t" => text.push(c),
-                    _ => out.push((c.to_string(), run)),
-                }
-            }
-            if first {
-                starts.push(true);
-            }
-            out
-        })
-        .collect();
     let run_wf = |r: usize| runs[r].format.width_factor.unwrap_or(1.0) * wf;
     // A stacked fraction's parts' widths (at STACK of the height), and the
     // slash's for a diagonal one.
@@ -186,6 +122,67 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
         let n = text.chars().count() as f64;
         text_width(&fonts[r], big, text) * height * f.height * run_wf(r) + n * gap(f.tracking, height * f.height)
     };
+    // The pieces some characters make: one a run, a tab one of its own, to
+    // go to the next stop.
+    let pieces = |chars: &[(char, usize)]| {
+        let mut out: Vec<(String, usize)> = Vec::new();
+        for (c, run) in chars {
+            match out.last_mut() {
+                Some((text, r)) if r == run && *c != '\t' && text != "\t" => text.push(*c),
+                _ => out.push((c.to_string(), *run)),
+            }
+        }
+        out
+    };
+    // How long they are to a line's end: as AutoCAD draws their fonts.
+    let rooms: Vec<f64> =
+        fonts.iter().map(|f| if shx::shx_font(f).is_some() { shx::ROOM } else { font::ROOM }).collect();
+    let fitted =
+        |chars: &[(char, usize)]| -> f64 { pieces(chars).iter().map(|(t, r)| piece_width(t, *r) / rooms[*r]).sum() };
+    // Each paragraph wrapped between its words in its own width: the
+    // text's, less its indents (and its first line's). A line's pieces,
+    // whether it starts a paragraph (for its indent), and how high its
+    // largest characters are, times the text's height: a line all in smaller
+    // ones is closer to the one above. (An empty line is as high as what
+    // ends it.)
+    let is_space = |(c, r): &(char, usize)| *c == ' ' && runs[*r].stack.is_none();
+    let mut lines: Vec<Vec<(String, usize)>> = Vec::new();
+    let mut starts: Vec<bool> = Vec::new();
+    let mut tallest: Vec<f64> = Vec::new();
+    let mut end = 0;
+    for (p, paragraph) in chars.split(|c| c.0 == '\n').enumerate() {
+        end += paragraph.len() + usize::from(p > 0);
+        let mut add = |line: Vec<(String, usize)>, first: bool| {
+            let ending = chars.get(end).or(chars.last()).map(|(_, r)| runs[*r].format.height);
+            let height = line.iter().map(|(_, r)| runs[*r].format.height).reduce(f64::max).or(ending);
+            lines.push(line);
+            starts.push(first);
+            tallest.push(height.filter(|h| *h > 0.0).unwrap_or(1.0));
+        };
+        if *width <= 0.0 {
+            add(pieces(paragraph), true);
+            continue;
+        }
+        // The words, as where each starts and ends.
+        let mut words: Vec<(usize, usize)> = Vec::new();
+        let mut from = 0;
+        for word in paragraph.split(is_space) {
+            words.push((from, from + word.len()));
+            from += word.len() + 1;
+        }
+        let measured: Vec<(f64, f64)> = words
+            .iter()
+            .map(|(from, to)| {
+                (from.checked_sub(1).map_or(0.0, |s| fitted(&paragraph[s..*from])), fitted(&paragraph[*from..*to]))
+            })
+            .collect();
+        let f = paragraph.first().map(|(_, r)| &runs[*r].format);
+        let ((first, left), right) = f.map_or(((0.0, 0.0), 0.0), |f| (f.indent, f.right_indent));
+        let limit = |line: usize| (width - (left + right + if line == 0 { first } else { 0.0 }) * height).max(1e-6);
+        for (i, line) in break_lines(&measured, limit).into_iter().enumerate() {
+            add(pieces(&paragraph[words[line.start].0..words[line.end - 1].1]), i == 0);
+        }
+    }
     // A line's indent: its paragraph's left one, and the first line's too.
     // (In multiples of the height, as are tab stops.)
     let indent = |i: usize, line: &[(String, usize)]| {
@@ -228,9 +225,22 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
                 x += piece_width(t, *r);
             }
         }
-        (starts, x)
+        // The spaces a line of several ends with stick out of it.
+        let mut hang = 0.0;
+        if *width > 0.0 || lines.len() > 1 {
+            for (t, r) in line.iter().rev() {
+                let spaces = &t[t.trim_end_matches(' ').len()..];
+                if spaces.is_empty() || runs[*r].stack.is_some() {
+                    break;
+                }
+                hang += piece_width(spaces, *r);
+                if spaces.len() < t.len() {
+                    break;
+                }
+            }
+        }
+        (starts, x - hang)
     };
-    let tallest = |line: &[(String, usize)]| line.iter().map(|(_, r)| runs[*r].format.height).fold(1.0, f64::max);
     // A line's paragraph's right indent.
     let right = |line: &[(String, usize)]| line.first().map_or(0.0, |(_, r)| runs[*r].format.right_indent * height);
     let widest = lines.iter().enumerate().map(|(i, l)| layout_line(i, l).1 + right(l)).fold(0.0, f64::max);
@@ -238,8 +248,7 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
     // line pushes those under it down. In columns, each column's lines
     // start at the top again: as many as its height holds (static
     // columns), or the lines shared out evenly.
-    let unit = if style_shx.is_some() { LINE_SPACING } else { style_face.row_height() / 0.7 };
-    let step = unit * look.line_spacing;
+    let step = LINE_SPACING * look.line_spacing;
     let columns = look.columns.as_ref().filter(|c| c.count > 1);
     let per_column = columns.map_or(lines.len(), |c| lines.len().div_ceil(c.count).max(1));
     let mut baselines = Vec::with_capacity(lines.len());
@@ -257,10 +266,10 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
         }
         let below = match f.and_then(|f| f.line_spacing) {
             Some(('e', exact)) => height * exact,
-            Some((_, times)) => height * unit * times * tallest(line),
-            None => height * step * tallest(line),
+            Some((_, times)) => height * LINE_SPACING * times * tallest[i],
+            None => height * step * tallest[i],
         };
-        let next = if in_column == 0 { height * tallest(line) } else { y + below + height * gap };
+        let next = if in_column == 0 { height * tallest[i] } else { y + below + height * gap };
         let full = match columns {
             Some(c) if !c.heights.is_empty() => {
                 let limit = c.heights.get(column).copied().unwrap_or(f64::INFINITY);
@@ -271,7 +280,7 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
         };
         if full {
             (column, in_column) = (column + 1, 0);
-            y = height * tallest(line);
+            y = height * tallest[i];
         } else {
             y = next;
         }
@@ -279,25 +288,28 @@ pub fn formatted_pieces(g: &Geometry, style_font: &str, big_font: &str) -> Vec<P
         baselines.push(y);
         column_of.push(column);
     }
-    let span = baselines.iter().copied().fold(*height, f64::max);
+    let span = baselines.iter().copied().fold(0.0, f64::max);
     let column_step = columns.map_or(0.0, |c| c.width + c.gutter);
     let (fx, fy) = attach.fractions();
+    // What the lines are aligned in: the text's own width when it has one,
+    // or its column's, else its widest line; and all of it.
+    let (across, whole) = match columns {
+        Some(c) => (c.width, c.width * c.count as f64 + c.gutter * (c.count - 1) as f64),
+        None if *width > 0.0 => (*width, *width),
+        None => (widest, widest),
+    };
     let mut out = Vec::new();
     for (i, (line, base)) in lines.iter().zip(&baselines).enumerate() {
         let (xs, length) = layout_line(i, line);
         let column_x = column_step * column_of[i] as f64;
-        // Centered or right aligned within the widest line, less its
-        // right indent.
-        let aligned = match line.first().map_or('l', |(_, r)| runs[*r].format.align) {
-            'c' => (widest - right(line) - length) / 2.0,
-            'r' => widest - right(line) - length,
-            _ => 0.0,
-        };
+        // Set left, centered or right in what its indents leave of that.
+        let share = line.first().map_or(0.0, |(_, r)| runs[*r].format.aligned(*attach));
+        let aligned = share * (across - right(line) - length);
         for ((text, r), at) in line.iter().zip(&xs) {
             if text == "\t" {
                 continue;
             }
-            let x = -fx * widest + aligned + at + column_x;
+            let x = -fx * whole + aligned + at + column_x;
             let f = &runs[*r].format;
             let w = piece_width(text, *r);
             let start = *position + Point::new(x, fy * span - base).rotated_about(Point::ORIGIN, *rotation);
@@ -477,6 +489,61 @@ mod tests {
         let centered = formatted_pieces(&text("\\pqc;WWWWWW\\Pi"), "", "");
         let (wide, short) = (&centered[0], &centered[1]);
         assert!(short.at.x > wide.at.x && short.at.x + short.width < wide.at.x + wide.width, "{centered:?}");
+    }
+
+    #[test]
+    fn lines_are_aligned_as_the_text_is_attached() {
+        // Where each piece starts and ends, on lines 20 wide.
+        let ends = |content: &str, at: Attach| -> Vec<(f64, f64)> {
+            let mut g = text(content);
+            if let Geometry::Text { attach, width, .. } = &mut g {
+                (*attach, *width) = (at, 20.0);
+            }
+            formatted_pieces(&g, "", "").iter().map(|p| (p.at.x, p.at.x + p.width)).collect()
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let two = "{\\C1;WWW}\\Pi";
+        let right = ends(two, Attach::TopRight);
+        assert!(right.iter().all(|e| near(e.1, 0.0)) && right[0].0 < right[1].0, "{right:?}");
+        let center = ends(two, Attach::MiddleCenter);
+        assert!(center.iter().all(|e| near(e.0, -e.1)) && center[0].0 < center[1].0, "{center:?}");
+        assert!(ends(two, Attach::BottomLeft).iter().all(|e| near(e.0, 0.0)));
+        // A paragraph's own alignment wins, in the text's width.
+        assert!(near(ends("\\pxqr;WWW", Attach::TopLeft)[0].1, 20.0));
+        assert!(near(ends("\\pxql;WWW", Attach::TopRight)[0].0, -20.0));
+        let middle = ends("\\pxqc;WWW", Attach::TopLeft)[0];
+        assert!(near(middle.0 + middle.1, 20.0), "{middle:?}");
+        // The spaces at a line's end don't push it in.
+        let spaced = ends("{\\C1;WWW}\\Pi ", Attach::TopRight);
+        assert!(near(spaced[1].0, right[1].0), "{spaced:?}");
+    }
+
+    #[test]
+    fn smaller_lines_are_measured_and_spaced_by_their_own_height() {
+        // As a company's logo has it: a small line under a large one.
+        let mut g = text("WALL\\P\\H0.5x;WALL WALL ");
+        let large = formatted_pieces(&text("{\\C1;WALL}"), "", "")[0].width;
+        if let Geometry::Text { attach, width, .. } = &mut g {
+            (*attach, *width) = (Attach::TopRight, large * 1.2);
+        }
+        let pieces = formatted_pieces(&g, "", "");
+        assert_eq!(pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["WALL", "WALL WALL "]);
+        // The large line's baseline is a height (2) down; the small one's
+        // as far below it as lines 1 high are spaced.
+        assert!((pieces[0].at.y + 2.0).abs() < 1e-9);
+        assert!((pieces[1].at.y + 2.0 + LINE_SPACING).abs() < 1e-9, "{pieces:?}");
+        // Alone, small text is as high as it is.
+        let mut small = text("\\H0.5x;WALL");
+        if let Geometry::Text { attach, .. } = &mut small {
+            *attach = Attach::TopLeft;
+        }
+        assert!((formatted_pieces(&small, "", "")[0].at.y + 1.0).abs() < 1e-9);
+        // The spaces a wrapped paragraph starts with stay.
+        let mut spaced = text("{\\C1;  WALL}");
+        if let Geometry::Text { width, .. } = &mut spaced {
+            *width = 100.0;
+        }
+        assert_eq!(formatted_pieces(&spaced, "", "")[0].text, "  WALL");
     }
 
     #[test]

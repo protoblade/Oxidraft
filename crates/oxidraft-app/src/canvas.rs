@@ -1363,7 +1363,6 @@ impl OxidraftApp {
     /// height, about 0.7 of the font size.
     fn draw_text(&self, painter: &Painter, rect: Rect, g: &Geometry, stroke: Stroke) {
         let Geometry::Text { position, height, rotation, width, attach, content, look } = g else { return };
-        let anchor = self.view.to_screen(rect, *position);
         // A selected text glows as a box instead.
         if stroke.width >= 4.0 {
             let corners = text_box(*position, *height, *rotation, *width, *attach, content, look);
@@ -1398,26 +1397,21 @@ impl OxidraftApp {
             }
             return;
         }
-        // Few distinct sizes keep egui's glyph cache small while zooming.
-        let size = 2f32.powf((px.min(400.0).log2() * 8.0).round() / 8.0);
-        let wrap = if *width > 0.0 { (*width * self.view.scale) as f32 } else { f32::INFINITY };
-        let text = oxidraft_model::annotation::plain_text(content);
-        let galley = painter.layout(text, crate::fonts::font_id(painter.ctx(), font, size), stroke.color, wrap);
-        // Anchor on the type itself, not egui's line box: "top" is the first
-        // line's capital height, "bottom" the last line's baseline.
-        let baseline = |row: &egui::epaint::text::PlacedRow| {
-            row.pos.y + row.row.glyphs.first().map_or(row.row.size.y * 0.8, |g| g.pos.y)
-        };
-        let first = galley.rows.first().map_or(0.0, baseline);
-        let last = galley.rows.last().map_or(0.0, baseline);
-        let (top, width) = (first - size * 0.7, galley.size().x);
-        let (fx, fy) = attach.fractions();
-        let offset = vec2(fx as f32 * width, top + fy as f32 * (last - top));
+        // Each line where plots put it, as wide as egui makes it.
+        let (size, grown) = glyph_size(px);
+        let id = crate::fonts::font_id(painter.ctx(), font, size);
         // World angles run counterclockwise; egui's clockwise on a y-down screen.
         let angle = -((*rotation + self.view.rotation) as f32).to_radians();
-        let pos = anchor - egui::emath::Rot2::from_angle(angle) * offset;
-        let shape = egui::epaint::TextShape::new(pos, galley, stroke.color).with_angle(angle);
-        paint_text(painter, shape, anchor, look.width_factor as f32, look.oblique as f32, first - offset.y);
+        let (fx, _) = attach.fractions();
+        let wf = if look.width_factor > 0.0 { look.width_factor as f32 } else { 1.0 };
+        for (line, at) in oxidraft_plot::font::placed_lines(oxidraft_plot::font::typeface(font), g) {
+            let galley = painter.layout_no_wrap(line, id.clone(), stroke.color);
+            let anchor = self.view.to_screen(rect, at);
+            let offset = vec2(fx as f32 * galley.size().x, first_baseline(&galley, size));
+            let pos = anchor - egui::emath::Rot2::from_angle(angle) * offset;
+            let shape = egui::epaint::TextShape::new(pos, galley, stroke.color).with_angle(angle);
+            paint_text(painter, shape, anchor, vec2(wf * grown, grown), look.oblique as f32);
+        }
     }
 
     /// Formatted MTEXT's pieces: each in its font, size, color, width and
@@ -1437,18 +1431,16 @@ impl OxidraftApp {
                     continue;
                 }
                 // Few distinct sizes, as for plain text; the width makes up the rest.
-                let size = 2f32.powf((px.min(400.0).log2() * 8.0).round() / 8.0);
+                let (size, grown) = glyph_size(px);
                 let id = crate::fonts::font_id(painter.ctx(), &piece.font, size);
                 let galley = painter.layout_no_wrap(piece.text.clone(), id, color);
-                let baseline = galley.rows.first().map_or(size * 0.8, |row| {
-                    row.pos.y + row.row.glyphs.first().map_or(row.row.size.y * 0.8, |g| g.pos.y)
-                });
+                let baseline = first_baseline(&galley, size);
                 let anchor = screen(piece.at);
                 let angle = -((piece.rotation + self.view.rotation) as f32).to_radians();
                 let pos = anchor - egui::emath::Rot2::from_angle(angle) * vec2(0.0, baseline);
                 let shape = egui::epaint::TextShape::new(pos, galley, color).with_angle(angle);
                 let width = piece.width_factor as f32 * px / size;
-                paint_text(painter, shape, anchor, width, piece.oblique as f32, 0.0);
+                paint_text(painter, shape, anchor, vec2(width, grown), piece.oblique as f32);
             }
             for (a, b) in piece.rules() {
                 painter.line_segment([screen(a), screen(b)], pen);
@@ -2057,19 +2049,32 @@ pub(crate) fn paint_point(painter: &Painter, at: Pos2, mode: i32, full: f32, str
     }
 }
 
-/// Paints text stretched by `width_factor` and slanted by `oblique` degrees
-/// along its own line, about `anchor` (its text style's look); plain text
-/// as it is. `baseline` is where the first line sits below `anchor`, which
-/// slanting leaves in place.
+/// The size egui draws text `px` high in: one of few distinct ones, to keep
+/// its glyph cache small while zooming, and none huge; and how many times
+/// as large to paint a huge one.
+pub(crate) fn glyph_size(px: f32) -> (f32, f32) {
+    let size = 2f32.powf((px.min(400.0).log2() * 8.0).round() / 8.0);
+    (size, if px > 400.0 { px / size } else { 1.0 })
+}
+
+/// How far below a galley's top its first baseline is, in a font `size` high.
+pub(crate) fn first_baseline(galley: &egui::Galley, size: f32) -> f32 {
+    galley
+        .rows
+        .first()
+        .map_or(size * 0.8, |row| row.pos.y + row.row.glyphs.first().map_or(row.row.size.y * 0.8, |g| g.pos.y))
+}
+
+/// Paints a line of text `stretch` times as wide and high, slanted by
+/// `oblique` degrees, about `anchor` on its baseline; plain text as it is.
 pub(crate) fn paint_text(
     painter: &Painter,
     shape: egui::epaint::TextShape,
     anchor: Pos2,
-    width_factor: f32,
+    stretch: egui::Vec2,
     oblique: f32,
-    baseline: f32,
 ) {
-    if (width_factor - 1.0).abs() < 1e-6 && oblique.abs() < 1e-6 {
+    if (stretch.x - 1.0).abs() < 1e-6 && (stretch.y - 1.0).abs() < 1e-6 && oblique.abs() < 1e-6 {
         painter.add(shape);
         return;
     }
@@ -2083,8 +2088,8 @@ pub(crate) fn paint_text(
     let shear = oblique.to_radians().tan();
     for v in &mut mesh.vertices {
         // Along the line and down from it; screen y points down, so up is negative.
-        let local = rot.inverse() * (v.pos - anchor);
-        let local = vec2(local.x * width_factor - (local.y - baseline) * shear, local.y);
+        let local = rot.inverse() * (v.pos - anchor) * stretch;
+        let local = vec2(local.x - local.y * shear, local.y);
         v.pos = anchor + rot * local;
     }
     painter.add(Shape::mesh(mesh));
@@ -2099,6 +2104,50 @@ mod tests {
         let mut path = ScreenPath::new(seen);
         points.iter().for_each(|p| path.push(*p));
         path.finish()
+    }
+
+    #[test]
+    fn a_texts_lines_show_aligned_as_its_attached() {
+        use oxidraft_model::Attach;
+        let app = OxidraftApp::blank();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        // Where each line starts and ends on screen, and its height there.
+        let lines = |attach: Attach, height: f64| {
+            let text = Geometry::Text {
+                look: Default::default(),
+                position: Point::ORIGIN,
+                height,
+                rotation: 0.0,
+                width: 0.0,
+                attach,
+                content: "Long line\\Pshort".into(),
+            };
+            let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+                app.draw_text(ui.painter(), rect, &text, Stroke::new(1.0, egui::Color32::WHITE));
+            });
+            out.textures_delta.clear();
+            let boxes = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(Rect::from_min_size(t.pos, t.galley.size())),
+                Shape::Mesh(m) => Some(m.calc_bounds()),
+                _ => None,
+            });
+            boxes.collect::<Vec<_>>()
+        };
+        let at = app.view.to_screen(rect, Point::ORIGIN).x;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let height = 20.0 / app.view.scale;
+        let left = lines(Attach::TopLeft, height);
+        assert!(left.len() == 2 && left.iter().all(|b| near(b.min.x, at)), "{left:?} at {at}");
+        assert!(left[0].width() > left[1].width() + 5.0 && left[0].min.y < left[1].min.y, "{left:?}");
+        let right = lines(Attach::TopRight, height);
+        assert!(right.len() == 2 && right.iter().all(|b| near(b.max.x, at)), "{right:?} at {at}");
+        let center = lines(Attach::TopCenter, height);
+        assert!(center.len() == 2 && center.iter().all(|b| near(b.center().x, at)), "{center:?} at {at}");
+        // Huge letters, larger than egui makes them: twice as wide and as
+        // high when they're twice as large.
+        let (once, twice) = (lines(Attach::TopRight, height * 25.0)[0], lines(Attach::TopRight, height * 50.0)[0]);
+        assert!((twice.width() / once.width() - 2.0).abs() < 0.02, "{once:?} {twice:?}");
+        assert!((twice.height() / once.height() - 2.0).abs() < 0.02, "{once:?} {twice:?}");
     }
 
     #[test]

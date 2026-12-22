@@ -23,6 +23,8 @@ fn main() {
         }
         app
     });
+    // Room for large letters, as a real window's graphics card gives.
+    h.input_mut().max_texture_side = Some(8192);
     h.run_steps(4);
     h.render().expect("render").save(output).expect("save png");
     println!("{output}");

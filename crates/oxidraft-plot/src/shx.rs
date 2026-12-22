@@ -447,9 +447,13 @@ impl ShxFont {
     }
 }
 
+/// A line in an SHX font breaks where it's wider than its text's box (but
+/// for a rounding error, in a box made to fit it).
+pub const ROOM: f64 = 1.0 + 1e-6;
+
 /// A text's strokes in the drawing, in SHX font `font`: capitals as high
-/// as the text, lines spaced as MTEXT's, the block placed by its
-/// attachment as the drawing area places text, stretched by its width
+/// as the text, lines spaced as MTEXT's, the block and each line placed by
+/// its attachment as the drawing area places text, stretched by its width
 /// factor and slanted by its obliquing.
 pub fn text_strokes(font: &ShxFont, big: Option<&ShxFont>, g: &oxidraft_model::Geometry) -> Vec<Vec<Point>> {
     let oxidraft_model::Geometry::Text { position, height, rotation, width, attach, content, look } = g else {
@@ -457,15 +461,14 @@ pub fn text_strokes(font: &ShxFont, big: Option<&ShxFont>, g: &oxidraft_model::G
     };
     let wf = if look.width_factor > 0.0 { look.width_factor } else { 1.0 };
     let wrap = if *width > 0.0 { width / (height * wf) } else { 0.0 };
-    let lines = crate::font::wrap_lines(content, wrap, |s| font.width_with(big, s));
-    let widest = lines.iter().map(|l| font.width_with(big, l)).fold(0.0, f64::max) * wf;
+    let lines = oxidraft_model::annotation::wrap_lines(content, wrap * ROOM, |s| font.width_with(big, s));
     let row = oxidraft_model::annotation::LINE_SPACING;
     let span = 1.0 + (lines.len() as f64 - 1.0) * row;
     let (fx, fy) = attach.fractions();
     let slant = look.oblique.to_radians().tan();
     let mut out = Vec::new();
     for (i, line) in lines.iter().enumerate() {
-        let origin = Point::new(-fx * widest, -1.0 + fy * span - i as f64 * row);
+        let origin = Point::new(-fx * font.width_with(big, line) * wf, -1.0 + fy * span - i as f64 * row);
         for stroke in font.line_with(big, line) {
             let placed = stroke
                 .iter()
@@ -695,6 +698,30 @@ mod tests {
         assert!(strokes[2][0].approx_eq(Point::new(1.4, 0.0)) && strokes[2][1].approx_eq(Point::new(2.4, 0.0)));
         assert_eq!(big_encodings(&[(0xA1, 0xFE)], "gbcbig.shx")[0], encoding_rs::GBK);
         assert_eq!(big_encodings(&[(0xA1, 0xFE)], "whgtxt.shx")[0], encoding_rs::EUC_KR);
+    }
+
+    #[test]
+    fn a_texts_lines_are_aligned_as_its_attached() {
+        use oxidraft_model::{Attach, Geometry};
+        let font = ShxFont::parse(&sample()).unwrap();
+        // Where the "A" alone on the second line starts: as wide as one, on
+        // lines as wide as three.
+        let second = |attach: Attach| {
+            let text = Geometry::Text {
+                position: Point::ORIGIN,
+                height: 1.0,
+                rotation: 0.0,
+                width: 0.0,
+                attach,
+                content: "AAA\\PA".into(),
+                look: Default::default(),
+            };
+            text_strokes(&font, None, &text)[6][0].x
+        };
+        let one = font.width("A");
+        assert!(second(Attach::TopLeft).abs() < 1e-9);
+        assert!((second(Attach::TopCenter) + one / 2.0).abs() < 1e-9);
+        assert!((second(Attach::TopRight) + one).abs() < 1e-9);
     }
 
     fn sample() -> Vec<u8> {
