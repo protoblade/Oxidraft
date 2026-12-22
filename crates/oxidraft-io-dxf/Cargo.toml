@@ -11,6 +11,8 @@ rust-version.workspace = true
 oxidraft-geom.workspace = true
 oxidraft-model.workspace = true
 dxf.workspace = true
+# The code pages of files before AutoCAD 2007; the dxf crate has it too.
+encoding_rs.workspace = true
 
 [lints]
 workspace = true

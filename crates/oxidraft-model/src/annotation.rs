@@ -104,6 +104,11 @@ impl TextLook {
     }
 }
 
+/// The text's first character, and the rest of it.
+fn first_char(text: &str) -> (&str, &str) {
+    text.split_at(text.chars().next().map_or(0, char::len_utf8))
+}
+
 /// Which point of a text's box its position refers to (MTEXT attachment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Attach {
@@ -388,7 +393,7 @@ pub fn mtext_runs(s: &str, height: f64) -> Vec<Run> {
                 format.italic = false;
                 if code == 'f' {
                     for flag in parts {
-                        match flag.trim().split_at(flag.trim().len().min(1)) {
+                        match first_char(flag.trim()) {
                             ("b", v) => format.bold = v == "1",
                             ("i", v) => format.italic = v == "1",
                             _ => {}
@@ -457,7 +462,7 @@ pub fn mtext_runs(s: &str, height: f64) -> Vec<Run> {
                         format.tabs.extend(stop(item));
                         continue;
                     }
-                    let (code, v) = item.split_at(item.len().min(1));
+                    let (code, v) = first_char(item);
                     match (code, v.parse::<f64>()) {
                         ("i", Ok(v)) => format.indent.0 = v,
                         ("l", Ok(v)) => format.indent.1 = v,
@@ -465,7 +470,7 @@ pub fn mtext_runs(s: &str, height: f64) -> Vec<Run> {
                         ("b", Ok(v)) => format.spacing.0 = v,
                         ("a", Ok(v)) => format.spacing.1 = v,
                         ("s", _) => {
-                            format.line_spacing = match v.split_at(v.len().min(1)) {
+                            format.line_spacing = match first_char(v) {
                                 (kind @ ("m" | "e"), n) => {
                                     n.parse::<f64>().ok().map(|n| (kind.chars().next().unwrap_or('m'), n))
                                 }
@@ -1882,6 +1887,15 @@ mod tests {
         assert_eq!(angle(detail, 59.6), "60°", "no length factor");
         let fine = DimStyle { angle_decimals: 2, angle_zeros: DropZeros { leading: false, trailing: true }, ..plain };
         assert_eq!((angle(fine, 60.0), angle(fine, 22.5)), ("60°".to_string(), "22.5°".to_string()));
+    }
+
+    #[test]
+    fn letters_where_codes_belong_are_passed_over() {
+        // Not ASCII, where a one-letter code should be.
+        for odd in ["\\fArial|ü1;A", "\\pü2;A", "\\psü;A", "\\pл,l3;A"] {
+            let runs = super::mtext_runs(odd, 2.5);
+            assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), "A", "{odd}");
+        }
     }
 
     #[test]

@@ -34,43 +34,6 @@ pub(crate) fn add_shape_styles(drawing: &mut Drawing, linetypes: &[Linetype]) {
     }
 }
 
-/// Text with its `\U+XXXX` escapes (as the dxf crate writes what isn't
-/// ASCII, for versions before AutoCAD 2007) as their characters.
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("\\U+") {
-        out.push_str(&rest[..at]);
-        let code = rest.get(at + 3..at + 7).and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32);
-        match code {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[at + 7..];
-            }
-            None => {
-                out.push_str("\\U+");
-                rest = &rest[at + 3..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Text with what isn't ASCII as `\U+XXXX` escapes, which every reader
-/// takes, whatever the file's version.
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match u32::from(c) {
-            // Past four digits: as it is.
-            code if c.is_ascii() || code > 0xFFFF => out.push(c),
-            code => out.push_str(&format!("\\U+{code:04X}")),
-        }
-    }
-    out
-}
-
 /// A DXF real as AutoCAD writes one: always with a decimal point.
 fn real(v: f64) -> String {
     if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 { format!("{v:.1}") } else { format!("{v}") }
@@ -104,8 +67,8 @@ fn styles(lines: &[&str]) -> Vec<(String, String, String)> {
                 }
             }
             "5" if in_style => out.last_mut().unwrap().0 = value.trim().to_string(),
-            "2" if in_style => out.last_mut().unwrap().1 = unescape(value),
-            "3" if in_style => out.last_mut().unwrap().2 = unescape(value),
+            "2" if in_style => out.last_mut().unwrap().1 = value.to_string(),
+            "3" if in_style => out.last_mut().unwrap().2 = value.to_string(),
             _ => {}
         }
     }
@@ -147,8 +110,7 @@ pub(crate) fn write_elements(dxf: &[u8], linetypes: &[Linetype]) -> Vec<u8> {
         }
         match (record.as_str(), code) {
             ("LTYPE", "2") => {
-                let name = unescape(value);
-                linetype = linetypes.iter().find(|l| l.name.eq_ignore_ascii_case(&name));
+                linetype = linetypes.iter().find(|l| l.name.eq_ignore_ascii_case(value));
             }
             ("LTYPE", "49") => {
                 pair.iter().for_each(|l| out.push_str(l));
@@ -168,7 +130,7 @@ pub(crate) fn write_elements(dxf: &[u8], linetypes: &[Linetype]) -> Vec<u8> {
                     out.push_str(&format!(" {code}{end}{}{end}", real(v)));
                 }
                 if let EmbeddedContent::Text { text, .. } = &e.content {
-                    out.push_str(&format!("  9{end}{}{end}", escape(text)));
+                    out.push_str(&format!("  9{end}{text}{end}"));
                 }
                 continue;
             }
@@ -224,7 +186,7 @@ pub(crate) fn read_elements(dxf: &[u8]) -> HashMap<String, Vec<Embedded>> {
         let number = || value.trim().parse::<f64>().ok();
         let last = raw.last_mut().filter(|r| Some(r.element) == element);
         match (code, last) {
-            ("2", _) => *name = unescape(value),
+            ("2", _) => *name = value.to_string(),
             ("49", _) => element = Some(element.map_or(0, |e| e + 1)),
             ("74", _) => {
                 let flags = value.trim().parse::<i16>().unwrap_or(0);
@@ -247,7 +209,7 @@ pub(crate) fn read_elements(dxf: &[u8]) -> HashMap<String, Vec<Embedded>> {
             ("50", Some(r)) => r.rotation = number().unwrap_or(0.0),
             ("44", Some(r)) => r.offset.x = number().unwrap_or(0.0),
             ("45", Some(r)) => r.offset.y = number().unwrap_or(0.0),
-            ("9", Some(r)) => r.text = unescape(value),
+            ("9", Some(r)) => r.text = value.to_string(),
             _ => {}
         }
     }

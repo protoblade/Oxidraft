@@ -287,6 +287,22 @@ pub fn native_objects() -> bool {
     NATIVE_OBJECTS.with(std::cell::Cell::get)
 }
 
+/// The code page Oxidraft's DXF names, and files before AutoCAD 2007 are
+/// saved in (letters it hasn't as `\U+XXXX`).
+const CODE_PAGE: &str = "ANSI_1252";
+
+/// Oxidraft's DXF, its letters past ASCII all `\U+XXXX`, naming UTF-8 in
+/// place of a code page: acadrust leaves such codes as they are for letters
+/// the page named has, taking them for the text's own.
+fn without_code_page(mut dxf: Vec<u8>) -> Vec<u8> {
+    let find =
+        |from: usize, what: &str| Some(from + dxf[from..].windows(what.len()).position(|w| w == what.as_bytes())?);
+    if let Some(at) = find(0, "$DWGCODEPAGE").and_then(|i| find(i, CODE_PAGE)) {
+        dxf.splice(at..at + CODE_PAGE.len(), *b"UTF-8");
+    }
+    dxf
+}
+
 /// The handles in DXF text, each with the kind of object it's on.
 fn written_handles(dxf: &[u8]) -> HashMap<u64, String> {
     let text = String::from_utf8_lossy(dxf);
@@ -312,7 +328,9 @@ fn cad(doc: &Document, version: DxfVersion) -> Result<CadDocument, Error> {
     let mut dxf = Vec::new();
     let handles = oxidraft_io_dxf::write_with_handles(doc, &mut dxf).map_err(|e| e.to_string())?;
     let written = written_handles(&dxf);
+    let dxf = without_code_page(dxf);
     let mut cad = DxfReader::from_reader(Cursor::new(dxf)).and_then(|r| r.read()).map_err(|e| e.to_string())?;
+    cad.header.code_page = CODE_PAGE.into();
     // Handles given out from here on are above every one written (a
     // SEQEND's too, which acadrust doesn't count); and the applications
     // acadrust starts with, when the file has none of them, don't keep a
@@ -405,7 +423,8 @@ fn cad(doc: &Document, version: DxfVersion) -> Result<CadDocument, Error> {
 /// which the file hasn't) handles that the file may have given attributes:
 /// it doesn't look inside INSERTs, where attributes and their SEQEND are.
 /// Those (a reference's in a block, written first, have low handles) get
-/// new ones; otherwise the DWG keeps only one of each pair.
+/// new ones, with those after them in the INSERT, as they're read back by
+/// handle; otherwise the DWG keeps only one of each pair.
 fn unclash_attributes(cad: &mut CadDocument) {
     use acadrust::tables::{Table, TableEntry};
     fn entries<T: TableEntry>(t: &Table<T>) -> impl Iterator<Item = u64> + '_ {
@@ -426,8 +445,10 @@ fn unclash_attributes(cad: &mut CadDocument) {
     for e in cad.entities() {
         let acadrust::EntityType::Insert(i) = e else { continue };
         let owned = i.attributes.iter().map(|a| a.common.handle).enumerate().map(|(n, h)| (Some(n), h));
+        let mut clashed = false;
         for (which, h) in owned.chain(i.seqend_handle.map(|h| (None, h))) {
-            if !h.is_null() && !used.insert(h.value()) {
+            clashed |= !h.is_null() && !used.insert(h.value());
+            if clashed {
                 clashes.push((e.common().handle, which));
             }
         }
@@ -2440,5 +2461,154 @@ mod tests {
     fn rejects_what_isnt_dwg() {
         assert!(read(b"0\nSECTION\n").is_err());
         assert!(is_dwg("plan.DWG") && !is_dwg("plan.dxf"));
+    }
+
+    /// Everything named or written in a drawing.
+    fn words(doc: &Document) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        out.extend(doc.layers().iter().map(|l| format!("{l:?}")));
+        out.extend(doc.text_styles().iter().map(|s| format!("style {}", s.name)));
+        out.extend(doc.groups().iter().map(|g| format!("group {} {}", g.name, g.description)));
+        let of = |place: &str, layer: &str, geometry: &Geometry| {
+            let text = match geometry {
+                Geometry::Text { content, look, .. } => format!("{content} {}", look.style),
+                Geometry::Insert { block, attributes, .. } => format!("{block} {attributes:?}"),
+                Geometry::Dimension { text, .. } => format!("{text:?}"),
+                Geometry::Hatch { .. } => "hatch".into(),
+                Geometry::AttributeDefinition { .. } => format!("{geometry:?}"),
+                _ => String::new(),
+            };
+            format!("{place} on {layer}: {text}")
+        };
+        out.extend(doc.entities().map(|e| format!("{} {:?}", of("model", &e.layer, &e.geometry), e.hyperlink)));
+        for b in doc.blocks().filter(|b| !b.name.starts_with('*')) {
+            out.extend(b.entities.iter().map(|e| of(&b.name, &e.layer, &e.geometry)));
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// A drawing with letters of Western Europe's code page (which files
+    /// before AutoCAD 2007 are saved in) and others, in its names and texts.
+    fn lettered(transparency: u8) -> Document {
+        let mut doc = Document::new();
+        let mut layer = Layer::new("Maße Ø", 3);
+        layer.transparency = transparency;
+        doc.add_layer(layer);
+        for (name, frozen) in [("Къща", true), ("Ограда", false)] {
+            let lineweight = oxidraft_model::Lineweight::Hundredths(50);
+            doc.add_layer(Layer { frozen, locked: !frozen, lineweight, ..Layer::new(name, 4) });
+        }
+        let style = oxidraft_model::TextStyle::new("Überschrift");
+        doc.set_text_style(style).unwrap();
+        let text = |content: &str, style: &str| Geometry::Text {
+            position: Point::new(1.0, 2.0),
+            height: 2.5,
+            rotation: 0.0,
+            content: content.into(),
+            attach: Attach::BottomLeft,
+            width: 0.0,
+            look: oxidraft_model::TextLook { style: style.into(), ..Default::default() },
+        };
+        let mut ids = Vec::new();
+        for content in ["Ø40", "45°", "±5 für Größe", "Ж2 é", "ROTAMAT®\\P2 m²", "C:\\dir"] {
+            ids.push(doc.add_on_layer(text(content, "Überschrift"), "Maße Ø", Color::ByLayer));
+        }
+        doc.add_group("Tür", "für Größe Ж", ids.clone()).unwrap();
+        doc.update(ids[0], |e| {
+            e.hyperlink =
+                Some(Box::new(oxidraft_model::Hyperlink { url: "plan.pdf".into(), description: "Größe".into() }));
+        });
+        let square = [(0.0, 0.0), (5.0, 0.0), (5.0, 5.0)].map(|(x, y)| Vertex::new(Point::new(x, y), 0.0));
+        for layer in ["Maße Ø", "Къща"] {
+            let hatch = Geometry::Hatch {
+                origin: Default::default(),
+                loops: vec![square.to_vec()],
+                pattern: HatchPattern::Ansi31,
+                scale: 1.0,
+                angle: 0.0,
+            };
+            doc.add_on_layer(hatch, layer, Color::ByLayer);
+        }
+        doc.add(Geometry::Dimension {
+            p1: Point::ORIGIN,
+            p2: Point::new(40.0, 0.0),
+            line: Point::new(30.0, 10.0),
+            rotation: 0.0,
+            aligned: false,
+            text: Some("Ø<> für ±5°".into()),
+            scale: 1.0,
+            extra: Default::default(),
+        });
+        let definition = Geometry::AttributeDefinition {
+            tag: "GRÖSSE".into(),
+            prompt: "Größe?".into(),
+            default: "Ø40".into(),
+            position: Point::new(3.0, 4.0),
+            height: 1.75,
+            rotation: 0.0,
+            attach: Attach::BottomLeft,
+            look: Default::default(),
+            constant: false,
+            invisible: false,
+        };
+        doc.define_block(Block {
+            name: "Tür".into(),
+            base: Point::ORIGIN,
+            entities: vec![
+                BlockEntity::new("Maße Ø", Color::ByLayer, definition),
+                BlockEntity::new("0", Color::ByLayer, text("Ø80 °", "Standard")),
+            ],
+        });
+        doc.add(Geometry::Insert {
+            block: "Tür".into(),
+            placement: Placement::at(Point::new(70.0, 20.0)),
+            attributes: [Attach::BottomLeft, Attach::MiddleCenter]
+                .map(|attach| Attribute {
+                    tag: format!("GRÖSSE{}", attach as u8),
+                    value: "Ø40 Ж".into(),
+                    layer: "Maße Ø".into(),
+                    color: Color::ByLayer,
+                    position: Point::new(73.0, 24.0),
+                    height: 1.75,
+                    rotation: 0.0,
+                    attach,
+                    look: Default::default(),
+                    invisible: false,
+                })
+                .to_vec(),
+            clip: None,
+        });
+        doc
+    }
+
+    #[test]
+    fn letters_and_attributes_survive_every_format() {
+        // A see-through layer takes the DXF format of AutoCAD 2010, where
+        // attributes lost their tags, places and heights.
+        for transparency in [0, 50] {
+            let doc = lettered(transparency);
+            let expected = words(&doc);
+            assert!(expected.iter().any(|w| w.contains("GRÖSSE")));
+            let check = |back: &Document, how: &str| {
+                let got = words(back);
+                // Groups are written on the way to a file, by acadrust.
+                let ours = |w: &&String| how != "Oxidraft's DXF" || !w.starts_with("group");
+                let lost: Vec<_> = expected.iter().filter(ours).filter(|w| !got.contains(w)).collect();
+                assert!(lost.is_empty(), "{how}, transparency {transparency}: lost {lost:#?} of {got:#?}");
+            };
+            // As letters in the files, not only read back as such.
+            let written = cad(&doc, Version::default().code()).unwrap();
+            assert!(written.layers.iter().any(|l| l.name == "Maße Ø"));
+            let coded = |e: &&acadrust::EntityType| format!("{e:?}").contains("U+00");
+            assert_eq!(written.entities().find(coded).map(|e| format!("{e:?}")), None);
+            let mut ours = Vec::new();
+            oxidraft_io_dxf::write(&doc, &mut ours).unwrap();
+            check(&oxidraft_io_dxf::read(&mut ours.as_slice()).unwrap().document, "Oxidraft's DXF");
+            check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
+            for version in [Version::R2000, Version::R2004, Version::R2007, Version::R2010, Version::R2018] {
+                check(&read(&write(&doc, version).unwrap()).unwrap().imported.document, &format!("{version:?}"));
+            }
+        }
     }
 }

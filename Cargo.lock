@@ -2988,6 +2988,7 @@ name = "oxidraft-io-dxf"
 version = "0.11.6"
 dependencies = [
  "dxf",
+ "encoding_rs",
  "oxidraft-geom",
  "oxidraft-model",
 ]

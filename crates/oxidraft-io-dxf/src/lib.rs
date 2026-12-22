@@ -26,10 +26,10 @@ mod clip_dxf;
 mod dim_xdata;
 mod dimstyle_dxf;
 mod embedded_dxf;
-mod escapes;
 mod hatch_dxf;
 mod layout_dxf;
 mod leader_xdata;
+mod letters;
 mod ltype_dxf;
 mod table_xdata;
 mod underlay_dxf;
@@ -2595,6 +2595,8 @@ pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<Ha
     let (drawing, hatches, styles, handles) =
         oxidraft_model::annotation::with_leader_style(doc.leader_style(), || build(doc));
     drawing.save(&mut buf)?;
+    // The names below are found in, and put into, plain text.
+    let buf = letters::as_utf8(&buf);
     // Layer flags: 1 frozen, 4 locked; 16 from an xref, 32 that xref found.
     let layers: Vec<(String, i16, i16)> = doc
         .layers()
@@ -2604,7 +2606,7 @@ pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<Ha
             (l.name.clone(), i16::from(l.frozen) | (i16::from(l.locked) << 2) | xref, l.lineweight.to_dxf())
         })
         .collect();
-    let fixed = fix_tables(&fix_attributes(&attribute_alignment_in_text(&buf), &styles), &layers);
+    let fixed = fix_tables(&fix_attributes(&attribute_codes_in_place(&buf), &styles), &layers);
     let fixed = ltype_dxf::write_elements(&fixed, &doc.linetypes());
     let fixed = dimstyle_dxf::write(&fixed, &doc.dim_style());
     // The dxf crate can only write ByLayer or ByBlock here.
@@ -2613,7 +2615,8 @@ pub fn write_with_handles<W: Write>(doc: &Document, writer: &mut W) -> Result<Ha
     let fixed = underlay_dxf::rename_type(&fixed, "UNDERLAYDEFINITION", "PDFDEFINITION");
     let fixed = clip_dxf::drop_unused_planes(&fixed);
     let fixed = fix_handles(&xdata_before_attributes(&drop_handleless_mtext(&fixed)));
-    writer.write_all(&hatch_dxf::insert_hatches(&fixed, &hatches)).map_err(Error::IoError)?;
+    let fixed = letters::escaped(hatch_dxf::insert_hatches(&fixed, &hatches));
+    writer.write_all(&fixed).map_err(Error::IoError)?;
     Ok(handles)
 }
 
@@ -2820,8 +2823,11 @@ fn layer_flags(dxf: &[u8]) -> Vec<(String, i16)> {
 /// AcDbAttribute part, where AutoCAD keeps them in AcDbText; readers going
 /// by AutoCAD's (acadrust, which drawings are saved through) don't look
 /// for them there, and an aligned attribute came back left-aligned, at 0,0
-/// if it hung from that point. They go back to AcDbText.
-fn attribute_alignment_in_text(dxf: &[u8]) -> Vec<u8> {
+/// if it hung from that point. They go back to AcDbText. The AcDbXrecord
+/// part it adds in AutoCAD 2007's format and later goes: Oxidraft has
+/// nothing to say there, and those readers took its empty tag, point and
+/// scale for the attribute's own tag, place and height.
+fn attribute_codes_in_place(dxf: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(dxf);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let pairs: Vec<&[&str]> = lines.chunks(2).collect();
@@ -2839,7 +2845,12 @@ fn attribute_alignment_in_text(dxf: &[u8]) -> Vec<u8> {
         if let Some(m) = marker.filter(|_| attribute) {
             let in_text = |c: &str| entity[..m].iter().any(|p| code(p) == c);
             let moves = |p: &&[&str]| matches!(code(p).as_str(), "72" | "11" | "21" | "31") && !in_text(&code(p));
-            let (moved, kept): (Vec<&[&str]>, Vec<&[&str]>) = entity[m + 1..].iter().copied().partition(moves);
+            // Up to the attribute's XDATA (codes 1000 on).
+            let xrecord = |p: &&[&str]| code(p) == "100" && p.get(1).is_some_and(|v| v.trim() == "AcDbXrecord");
+            let own = entity[m + 1..].iter().position(xrecord).map_or(end - i, |x| m + 1 + x);
+            let xdata = entity[own..].iter().position(|p| code(p).len() == 4).map_or(end - i, |x| own + x);
+            let codes = entity[m + 1..own].iter().chain(&entity[xdata..]).copied();
+            let (moved, kept): (Vec<&[&str]>, Vec<&[&str]>) = codes.partition(moves);
             order = entity[..m].iter().chain(&moved).chain(&entity[m..=m]).chain(&kept).copied().collect();
         }
         order.iter().for_each(|p| p.iter().for_each(|l| out.push_str(l)));
@@ -2898,7 +2909,7 @@ fn left_out(dxf: &[u8], drawing: &Drawing, hatches: &[hatch_dxf::RawHatch]) -> u
     if dxf.starts_with(b"AutoCAD Binary DXF") {
         return 0;
     }
-    let of_dimension = |block: &str| block.len() > 1 && block[..2].eq_ignore_ascii_case("*D");
+    let of_dimension = |block: &str| block.get(..2).is_some_and(|b| b.eq_ignore_ascii_case("*D"));
     let mut lines = dxf.split(|b| *b == b'\n').map(|l| l.trim_ascii());
     let (mut in_file, mut section, mut block): (usize, &[u8], String) = (0, b"", String::new());
     let mut record: &[u8] = b"";
@@ -2932,13 +2943,14 @@ fn left_out(dxf: &[u8], drawing: &Drawing, hatches: &[hatch_dxf::RawHatch]) -> u
 pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(Error::IoError)?;
+    let bytes = letters::as_utf8(&bytes);
     let bytes = acad_table::as_references(&bytes);
     let bytes = embedded_dxf::unpacked(&bytes);
     let bytes = underlay_dxf::rename_type(&bytes, "PDFDEFINITION", "UNDERLAYDEFINITION");
     // The dxf crate drops angles between two lines. Under the other kind's
     // name it reads their points, and their type still tells them apart.
     let bytes = underlay_dxf::rename_type(&bytes, "AcDb2LineAngularDimension", "AcDb3PointAngularDimension");
-    let drawing = Drawing::load(&mut &*escapes::keep_backslashes(&bytes))?;
+    let drawing = Drawing::load_with_encoding(&mut &*bytes, encoding_rs::UTF_8)?;
     let hatches = hatch_dxf::read_hatches(&bytes);
     let raw = Raw {
         attributes: attribute_styles(&bytes),
