@@ -179,7 +179,6 @@ fn imported_from(cad: &mut CadDocument) -> Result<Imported, Error> {
     fields::restore(cad, &mut imported);
     dimassoc::restore(cad, &mut imported);
     annotative_styles(cad, &mut imported.document);
-    mtext_layout(cad, &mut imported);
     dynblocks::import(cad, &mut imported);
     annotative::restore(cad, &mut imported);
     dimbreaks::restore(cad, &mut imported);
@@ -190,29 +189,6 @@ fn imported_from(cad: &mut CadDocument) -> Result<Imported, Error> {
         imported.document.set_limits_check(true);
     }
     Ok(imported)
-}
-
-/// MTEXT's columns and line spacing as acadrust reads them (AutoCAD keeps
-/// columns in an embedded object the DXF reader doesn't know).
-fn mtext_layout(cad: &CadDocument, imported: &mut Imported) {
-    for e in cad.entities() {
-        let acadrust::EntityType::MText(m) = e else { continue };
-        let Some(&id) = imported.handles.get(&e.common().handle.value()) else { continue };
-        let c = &m.column_data;
-        let columns = (c.column_type != 0 && c.column_count > 1).then(|| oxidraft_model::annotation::Columns {
-            count: c.column_count as usize,
-            width: if c.width > 0.0 { c.width } else { m.rectangle_width },
-            gutter: c.gutter.max(0.0),
-            heights: c.heights.clone(),
-        });
-        let spacing = if m.line_spacing_factor > 0.0 { m.line_spacing_factor } else { 1.0 };
-        imported.document.update(id, |e| {
-            if let oxidraft_model::Geometry::Text { look, .. } = &mut e.geometry {
-                look.columns = columns;
-                look.line_spacing = spacing;
-            }
-        });
-    }
 }
 
 /// Text styles AutoCAD marks annotative are so here.
@@ -227,11 +203,13 @@ fn annotative_styles(cad: &CadDocument, doc: &mut Document) {
 
 /// A DXF file, its texts' AutoCAD fields brought back as field codes. One
 /// with multileaders, which the DXF reader doesn't know, is read by
-/// acadrust, as a DWG is.
+/// acadrust, as a DWG is; so is a binary one with embedded objects (an
+/// MTEXT's, from AutoCAD 2018 on), which that reader only unpacks in text.
 pub fn read_dxf(bytes: &[u8]) -> Result<Imported, Error> {
-    if bytes.windows(11).any(|w| w == b"MULTILEADER")
-        && let Ok(mut cad) = DxfReader::from_reader(Cursor::new(bytes.to_vec())).and_then(|r| r.read())
-    {
+    let binary = bytes.starts_with(b"AutoCAD Binary DXF");
+    let unknown = bytes.windows(11).any(|w| w == b"MULTILEADER")
+        || (binary && bytes.windows(15).any(|w| w == b"Embedded Object"));
+    if unknown && let Ok(mut cad) = DxfReader::from_reader(Cursor::new(bytes.to_vec())).and_then(|r| r.read()) {
         keep_known_xdata(&mut cad);
         return imported_from(&mut cad);
     }
@@ -245,11 +223,6 @@ pub fn read_dxf(bytes: &[u8]) -> Result<Imported, Error> {
         && let Ok(cad) = DxfReader::from_reader(Cursor::new(bytes.to_vec())).and_then(|r| r.read())
     {
         dimassoc::restore(&cad, &mut imported);
-    }
-    if bytes.windows(15).any(|w| w == b"Embedded Object")
-        && let Ok(cad) = DxfReader::from_reader(Cursor::new(bytes.to_vec())).and_then(|r| r.read())
-    {
-        mtext_layout(&cad, &mut imported);
     }
     if bytes.windows(18).any(|w| w == b"ACAD_ENHANCEDBLOCK")
         && let Ok(cad) = DxfReader::from_reader(Cursor::new(bytes.to_vec())).and_then(|r| r.read())
@@ -1200,28 +1173,30 @@ mod tests {
             columns: Some(Columns { count: 2, width: 40.0, gutter: 5.0, heights: vec![30.0, 30.0] }),
             ..Default::default()
         };
-        doc.add(Geometry::Text {
-            position: Point::new(0.0, 50.0),
+        let text = Geometry::Text {
+            position: Point::new(10.0, 50.0),
             height: 2.5,
             rotation: 0.0,
             width: 40.0,
-            attach: oxidraft_model::Attach::TopLeft,
+            attach: oxidraft_model::Attach::TopRight,
             content: "Notes\\Pone\\Ptwo".into(),
             look: look.clone(),
-        });
+        };
+        doc.add(text.clone());
         let check = |back: &Document, how: &str| {
-            let got = back.entities().find_map(|e| match &e.geometry {
-                Geometry::Text { look, .. } => Some(look.clone()),
-                _ => None,
-            });
-            let got = got.unwrap_or_default();
-            assert_eq!((got.line_spacing, got.columns), (look.line_spacing, look.columns.clone()), "{how}");
+            let got: Vec<&Geometry> = back.entities().map(|e| &e.geometry).collect();
+            assert_eq!(got, [&text], "{how}");
         };
         let mut ours = Vec::new();
         oxidraft_io_dxf::write(&doc, &mut ours).unwrap();
         check(&oxidraft_io_dxf::read(&mut ours.as_slice()).unwrap().document, "Oxidraft's DXF");
         check(&read_dxf(&write_dxf(&doc).unwrap()).unwrap().document, "DXF");
         check(&read(&write(&doc, Version::R2018).unwrap()).unwrap().imported.document, "DWG");
+        // A binary DXF with columns as AutoCAD 2018 keeps them.
+        let cad = DwgReader::from_stream(Cursor::new(write(&doc, Version::R2018).unwrap())).read().unwrap();
+        let binary = DxfWriter::new_binary(&cad).with_version(DxfVersion::AC1032).write_to_vec().unwrap();
+        assert!(binary.starts_with(b"AutoCAD Binary DXF"));
+        check(&read_dxf(&binary).unwrap().document, "binary DXF");
     }
 
     #[test]

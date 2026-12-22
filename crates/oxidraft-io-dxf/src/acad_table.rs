@@ -5,13 +5,13 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-type Pair<'a> = &'a [&'a [u8]];
+pub(crate) type Pair<'a> = &'a [&'a [u8]];
 
-fn code<'a>(pair: Pair<'a>) -> &'a [u8] {
+pub(crate) fn code<'a>(pair: Pair<'a>) -> &'a [u8] {
     pair[0].trim_ascii()
 }
 
-fn value<'a>(pair: Pair<'a>) -> &'a [u8] {
+pub(crate) fn value<'a>(pair: Pair<'a>) -> &'a [u8] {
     pair.get(1).map_or(&b""[..], |v| v.trim_ascii())
 }
 

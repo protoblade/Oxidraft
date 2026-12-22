@@ -25,6 +25,7 @@ mod array_xdata;
 mod clip_dxf;
 mod dim_xdata;
 mod dimstyle_dxf;
+mod embedded_dxf;
 mod escapes;
 mod hatch_dxf;
 mod layout_dxf;
@@ -2932,6 +2933,7 @@ pub fn read<R: BufRead>(reader: &mut R) -> Result<Imported, Error> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(Error::IoError)?;
     let bytes = acad_table::as_references(&bytes);
+    let bytes = embedded_dxf::unpacked(&bytes);
     let bytes = underlay_dxf::rename_type(&bytes, "PDFDEFINITION", "UNDERLAYDEFINITION");
     // The dxf crate drops angles between two lines. Under the other kind's
     // name it reads their points, and their type still tells them apart.
