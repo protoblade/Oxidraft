@@ -17,7 +17,7 @@ use crate::theme;
 pub(crate) const PREFIX: &str = "TRACE$";
 
 pub(crate) fn is_trace_layer(layer: &str) -> bool {
-    layer.len() > PREFIX.len() && layer[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    layer.len() > PREFIX.len() && layer.get(..PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
 }
 
 /// The Traces palette: the name of a trace to make.
@@ -208,5 +208,17 @@ impl OxidraftApp {
         if open {
             self.traces_palette = Some(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_trace_layer;
+
+    #[test]
+    fn traces_are_told_from_layers_in_any_alphabet() {
+        assert!(is_trace_layer("TRACE$Review") && is_trace_layer("trace$Преглед"));
+        // The sixth byte is inside a letter.
+        assert!(!is_trace_layer("ПС-Кота") && !is_trace_layer("1 Кота") && !is_trace_layer("TRACE$"));
     }
 }
